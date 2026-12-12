@@ -71,9 +71,13 @@ jobs:
           assert "github-actions" in dep and "pip" in dep and "weekly" in dep
           rc = read("release_check.py")
           assert "enforce_admins" in rc and "UNVERIFIED" in rc
+          import json as _json
+          import release_check as _rc
+          _exp = _json.load(open("branch_protection_export.json", encoding="utf-8"))
+          assert _rc.evaluate(_exp) == [], _rc.evaluate(_exp)
           print("docs/supply-chain/release checks OK")
           PY
-      - name: Release protection verification (reporting; authoritative run needs admin token)
+      - name: Release protection verification (REPORTING ONLY — green here is NOT proof of protection; see branch_protection_export.json)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

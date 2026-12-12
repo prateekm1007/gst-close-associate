@@ -79,6 +79,18 @@ class TestRetentionBoundaries(unittest.TestCase):
         self.assertEqual(D("2020-06", legal_hold=True), date(9999, 12, 31))
 
 
+class TestProtectionExport(unittest.TestCase):
+    """Corrective §9: committed branch-protection export must itself evaluate
+    compliant via release_check.evaluate (independently verifiable from repo)."""
+
+    def test_exported_protection_is_compliant(self):
+        import release_check
+        path = os.path.join(os.path.dirname(__file__), "..", "branch_protection_export.json")
+        with open(path, encoding="utf-8") as f:
+            exported = json.load(f)
+        self.assertEqual(release_check.evaluate(exported), [])
+
+
 class TestParserValidation(unittest.TestCase):
     """Corrective §4: marker-satisfying fabrications fail genuine parsing."""
 
