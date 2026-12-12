@@ -56,8 +56,8 @@ class TestRollback(unittest.TestCase):
         stray = os.path.join(os.path.dirname(files[0]), "stray.tmp")
         with open(stray, "wb") as f:
             f.write(b"orphan")
-        c = server.conn(); removed = server.sweep_orphan_imports(c); c.commit(); c.close()
-        self.assertGreaterEqual(removed, 1)
+        c = server.conn(); out = server.sweep_orphan_imports(c); c.commit(); c.close()
+        self.assertGreaterEqual(out["orphans_removed"], 1)
         self.assertTrue(os.path.exists(files[0]))
 
 

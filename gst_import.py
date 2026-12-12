@@ -46,6 +46,21 @@ class QuarantineError(ValueError):
     """Unparseable/ambiguous source format. Caller quarantines; nothing ingested."""
 
 
+# One schema-drift policy for every format (R8 WS4): financially material
+# concepts that must never be silently discarded when unmapped.
+MATERIAL_TOKENS = ("tax", "amount", "value", "gstin", "itc", "credit", "blocked",
+                   "assessable", "igst", "cgst", "sgst", "cess")
+
+
+def material_unknowns(names):
+    out = []
+    for u in names or []:
+        norm = re.sub(r"[^a-z0-9]", "", str(u).lower())
+        if any(t in norm for t in MATERIAL_TOKENS):
+            out.append(u)
+    return sorted(out)
+
+
 _CANON_BY_NORM = {re.sub(r"[^a-z0-9]", "", f): f for f in CANONICAL_FIELDS}
 
 
@@ -104,11 +119,13 @@ class CsvAdapter:
             canon_headers.append(canon)
         if "invoice_no" not in seen:
             raise QuarantineError("CSV must include an invoice number column (e.g. 'Invoice No')")
-        material = [u for u in unknown_fields if any(t in re.sub(r"[^a-z0-9]", "", u.lower()) for t in ("tax", "amount", "gstin", "value"))]
+        material = material_unknowns(unknown_fields)
         if material:
             raise QuarantineError(f"unmapped potentially material columns would be discarded: {material}")
         rows = []
         for r in rdr:
+            if None in r and any((v or "").strip() for v in (r.get(None) or [])):
+                raise QuarantineError("CSV row has extra cells beyond the header - ambiguous, refusing to discard them")
             out = {}
             for raw_h, canon in zip(rdr.fieldnames, canon_headers):
                 if canon:
@@ -140,25 +157,46 @@ class JsonPortalAdapter:
 
         unknown_raw = set()
 
-        def _contains_invoice_like(node, budget=[300]):
-            if budget[0] <= 0:
-                return False
-            budget[0] -= 1
+        def _contains_invoice_like(node, budget=None):
+            """Tri-state: True=invoice-like found, False=confidently none, None=could not
+            determine within budget (caller must quarantine, never silently skip)."""
+            if budget is None:
+                budget = [300]
             if isinstance(node, dict):
                 if normalize_row_keys(node).get("invoice_no"):
                     return True
-                return any(_contains_invoice_like(v, budget) for v in node.values())
+                result = False
+                for v in node.values():
+                    budget[0] -= 1
+                    if budget[0] <= 0:
+                        return None
+                    r = _contains_invoice_like(v, budget)
+                    if r is True:
+                        return True
+                    if r is None:
+                        result = None
+                return result
             if isinstance(node, list):
-                return any(_contains_invoice_like(x, budget) for x in node)
+                result = False
+                for x in node:
+                    budget[0] -= 1
+                    if budget[0] <= 0:
+                        return None
+                    r = _contains_invoice_like(x, budget)
+                    if r is True:
+                        return True
+                    if r is None:
+                        result = None
+                return result
             return False
 
         def walk(node, depth=0):
-            # R7 WS4: recurse through wrapper lists/dicts; only stop at lists positively
-            # identified as invoice rows. Over-depth invoice-like content quarantines -
-            # never silently skipped (partial-import prevention).
+            # R8 WS4: recurse through wrapper lists/dicts; only stop at lists positively
+            # identified as invoice rows. Over-depth or budget-exhausted ambiguous
+            # content quarantines - never silently skipped (partial-import prevention).
             if depth > 5:
-                if _contains_invoice_like(node):
-                    raise QuarantineError("nested document exceeds depth limit with invoice-like content")
+                if _contains_invoice_like(node) is not False:
+                    raise QuarantineError("nested document exceeds depth/traversal limits with potentially invoice-like content")
                 return
             if isinstance(node, list):
                 dicts = [x for x in node if isinstance(x, dict)]
@@ -178,8 +216,14 @@ class JsonPortalAdapter:
                         walk(item, depth + 1)
                 return
             if isinstance(node, dict):
-                for v in node.values():
-                    walk(v, depth + 1)
+                # wrapper-level scalar fields are provenance too: material unknowns
+                # on wrappers must not be silently lost (R8 WS4)
+                for kk, vv in node.items():
+                    if not isinstance(vv, (dict, list)):
+                        norm = re.sub(r"[^a-z0-9]", "", str(kk).lower())
+                        if not canon_for(norm) and str(kk) not in ("retPeriod", "period", "fp", "generationDate", "generatedAt", "downloadDate"):
+                            unknown_raw.add(str(kk))
+                    walk(vv, depth + 1)
         walk(data)
         rows = [r for r in rows if r.get("invoice_no")]
         if not rows:
@@ -201,7 +245,7 @@ class JsonPortalAdapter:
         meta["duplicates_deduped"] = dup_count
         meta["raw_top_level_keys"] = sorted(data.keys()) if isinstance(data, dict) else ["<array>"]
         meta["unknown_fields"] = sorted(unknown_raw)
-        material = [u for u in unknown_raw if any(t in re.sub(r"[^a-z0-9]", "", u.lower()) for t in ("tax", "amount", "value", "gstin"))]
+        material = material_unknowns(sorted(unknown_raw))
         if material:
             raise QuarantineError(f"unmapped potentially material fields would be discarded: {sorted(material)}")
         return deduped, meta
@@ -333,8 +377,7 @@ class ExcelAdapter:
         unknown_headers = sorted({str(cells_by_coord.get((header_row, ci), "")).strip()
                                   for ci, c in col_canon.items() if c is None
                                   and str(cells_by_coord.get((header_row, ci), "")).strip()})
-        _material = [u for u in unknown_headers if any(t in re.sub(r"[^a-z0-9]", "", u.lower())
-                                                       for t in ("tax", "amount", "value", "gstin", "itc", "credit", "blocked", "assessable"))]
+        _material = material_unknowns(unknown_headers)
         if _material:
             raise QuarantineError(f"unmapped potentially material XLSX columns would be discarded: {_material}")
         rows = []

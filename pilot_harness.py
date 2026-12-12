@@ -85,7 +85,7 @@ def run_synthetic(out_path=None, workdir=None):
     ca2 = MiniClient(port); ca2.login("ca2@sharmaca.in", "SharmaCA2@123")
     staff = MiniClient(port); staff.login("staff@sharmaca.in", "Staff@12345")
     scenarios = []
-    totals = {"tp": 0, "fp": 0, "fn": 0, "interventions": 0, "minutes": 0,
+    totals = {"tp": 0, "fp": 0, "fn": 0, "interventions": 0, "audit_gap_proxy_minutes": 0,
               "ext_correct": 0, "ext_total": 0, "completed": 0, "failures": 0, "recoveries": 0, "seconds": 0.0}
 
     def create_client(name, gstin_base, state, qrmp=False):
@@ -120,14 +120,14 @@ def run_synthetic(out_path=None, workdir=None):
                "measured_ca_review_seconds": by_kind.get("ca_review", 0),
                "client_wait_seconds": bd.get("client_wait_seconds", 0),
                "audit_gap_proxy_minutes": bd.get("reviewer_minutes_measured", 0),
-               "reviewer_minutes": bd.get("reviewer_minutes_measured", 0), "status": d["status"],
+               "status": d["status"],
                "exceptions_expected": sorted(list(x) for x in expected_excs),
                "exceptions_predicted": sorted(list(x) for x in predicted_all),
                "tp": tp, "fp": fp, "fn": fn, "failures_injected": failures, "recoveries": recoveries}
         scenarios.append(row)
         totals.update({"tp": totals["tp"] + tp, "fp": totals["fp"] + fp, "fn": totals["fn"] + fn,
                        "interventions": totals["interventions"] + row["human_interventions"],
-                       "minutes": totals["minutes"] + row["reviewer_minutes"],
+                       "audit_gap_proxy_minutes": totals["audit_gap_proxy_minutes"] + row["audit_gap_proxy_minutes"],
                        "completed": totals["completed"] + (1 if d["status"] in ("filed", "closed") else 0),
                        "failures": totals["failures"] + failures, "recoveries": totals["recoveries"] + recoveries,
                        "seconds": totals["seconds"] + seconds})
@@ -218,15 +218,15 @@ def run_synthetic(out_path=None, workdir=None):
         approve_and_close(job3, "ACK-PILOT-S3")
         finish_scenario("golden_dataset", job3, expected3, t0, failures, recoveries)
 
-        metrics = compute_metrics(totals["tp"], totals["fp"], totals["fn"], totals["interventions"],
-                                  len(scenarios), totals["minutes"], totals["ext_correct"], totals["ext_total"],
-                                  totals["completed"], len(scenarios), totals["failures"], totals["recoveries"],
-                                  totals["seconds"])
-        # R6 WS7: aggregates from explicit timing events (per-scenario measured fields),
-        # never from the audit-gap proxy.
+        # R8 WS7: aggregates from explicit timing events ONLY. The audit-gap proxy is
+        # reported separately and never feeds any reviewer-minutes metric.
         _staff_secs = sum(s["measured_staff_active_seconds"] for s in scenarios)
         _ca_secs = sum(s["measured_ca_review_seconds"] for s in scenarios)
         _wait_secs = sum(s["client_wait_seconds"] for s in scenarios)
+        metrics = compute_metrics(totals["tp"], totals["fp"], totals["fn"], totals["interventions"],
+                                  len(scenarios), _ca_secs / 60.0, totals["ext_correct"], totals["ext_total"],
+                                  totals["completed"], len(scenarios), totals["failures"], totals["recoveries"],
+                                  totals["seconds"])
         metrics.update({
             "measured_staff_active_seconds_total": _staff_secs,
             "measured_ca_review_seconds_total": _ca_secs,
@@ -240,7 +240,7 @@ def run_synthetic(out_path=None, workdir=None):
                   "reviewer_minutes_basis": "audit-gap proxy only (reviewer_minutes_measured in server metrics); pilot aggregates below use explicit timing events",
                   "note": "Synthetic harness measurements only. Phase 7 requires >=50 authorised real client-periods over two cycles; not run.",
                   "scenarios": scenarios, "aggregate": metrics,
-                  "totals": {k: totals[k] for k in ("tp", "fp", "fn", "interventions", "minutes", "completed", "failures", "recoveries")}}
+                  "totals": {k: totals[k] for k in ("tp", "fp", "fn", "interventions", "audit_gap_proxy_minutes", "completed", "failures", "recoveries")}}
         if out_path:
             os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
             with open(out_path, "w") as f:

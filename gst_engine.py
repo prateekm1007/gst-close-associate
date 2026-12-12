@@ -416,13 +416,16 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         raws = norm_groups[k]
         if len(raws) > 1:
             collision_keys.add(k)
-            sample = next(b for b in books if match_key(b) == k)
+            # deterministic sample independent of upload order (R8 WS4)
+            sample = min((b for b in books if match_key(b) == k),
+                         key=lambda r: ((r.get("invoice_no") or "").strip(), D(r.get("taxable") or 0), tax_of(r)))
             exc("INVOICE_NORM_COLLISION", "medium", sample,
                 f"Distinct invoice numbers {sorted(raws)} normalise to the same key ({k[1]}); matching may collide.",
                 "CA to confirm these are the same document family before matching.", "staff", False,
                 f"books:{sorted(raws)} normalized={k[1]}")
-    # deterministic, input-order-independent processing
-    books = sorted(books, key=lambda r: (match_key(r), D(r.get("taxable") or 0), tax_of(r), D(r.get("total") or 0)))
+    # deterministic, input-order-independent processing (raw invoice breaks ties)
+    books = sorted(books, key=lambda r: (match_key(r), (r.get("invoice_no") or "").strip(),
+                                         D(r.get("taxable") or 0), tax_of(r), D(r.get("total") or 0)))
 
     for b in books:
         key = match_key(b)

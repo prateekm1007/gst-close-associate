@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, r1, r2, r3, r4, r5, r6, r7]
+    branches: [main, r1, r2, r3, r4, r5, r6, r7, r8]
 
 permissions:
   contents: read
@@ -67,11 +67,17 @@ jobs:
           python pilot_harness.py --out "$RUNNER_TEMP/fresh.json"
           python - <<'PY'
           import json, os
+          VOLATILE = {"seconds", "avg_seconds_per_workflow",
+                      "measured_staff_active_seconds", "measured_ca_review_seconds", "client_wait_seconds",
+                      "measured_staff_active_seconds_total", "measured_ca_review_seconds_total",
+                      "measured_client_wait_seconds_total",
+                      "avg_measured_ca_review_minutes_per_client_period",
+                      "avg_reviewer_minutes_per_client_period"}
           def strip(o):
-              # volatile duration-derived fields (seconds + derived minutes) vary run to run;
-              # structural/count/precision fields must match exactly
+              # explicit volatile whitelist only: basis labels, definitions, counts and
+              # scenario structure are compared exactly (R8 WS7)
               if isinstance(o, dict):
-                  return {k: strip(v) for k, v in o.items() if "seconds" not in k and "minutes" not in k}
+                  return {k: strip(v) for k, v in o.items() if k not in VOLATILE}
               if isinstance(o, list):
                   return [strip(x) for x in o]
               return o

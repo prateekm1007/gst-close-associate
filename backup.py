@@ -37,7 +37,10 @@ def _aesgcm():
 
 
 def _snapshot_bytes(db_path):
-    tmp = f"{db_path}.snapshot-{uuid.uuid4().hex}.tmp"  # unique per backup: concurrent backups cannot race on one temp name
+    import app_config
+    # R8 WS8: snapshots route through the configured temp dir (the same dir the
+    # deployment checker attests), with a unique private name per backup.
+    tmp = os.path.join(app_config.resolve_temp_dir(), f"gst-snapshot-{uuid.uuid4().hex}.tmp")
     try:
         src = sqlite3.connect(db_path)
         dst = sqlite3.connect(tmp)
@@ -72,6 +75,8 @@ def do_backup(args):
     if not _key_source and not getattr(args, "allow_plaintext", False):
         raise SystemExit("encrypted backup required: pass --key-file or --passphrase (plaintext only via explicit --allow-plaintext for local dev)")
     data = _snapshot_bytes(args.db)
+    import app_config
+    args.out = app_config.resolve_backup_dir(getattr(args, "out", None))
     os.makedirs(args.out, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
     salt = os.urandom(16)
@@ -122,7 +127,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=None, help="database path (default: GST_DB_PATH env or <repo>/gst.db, resolved)")
     ap.add_argument("--production", action="store_true", help="production mode: plaintext backups refused regardless of --allow-plaintext")
-    ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups"))
+    ap.add_argument("--out", default=None, help="backup destination dir (default: GST_BACKUP_DIR or <repo>/backups via shared resolver)")
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--passphrase", default=None)
     ap.add_argument("--allow-plaintext", action="store_true", help="dev only: write a plaintext backup (refused under GST_ENV=production)")
