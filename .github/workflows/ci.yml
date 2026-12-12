@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, r1, r2, r3, r4, r5]
+    branches: [main, r1, r2, r3, r4, r5, r6]
 
 permissions:
   contents: read
