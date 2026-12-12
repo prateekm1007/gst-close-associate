@@ -678,7 +678,9 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 # return period must overlap that span, and the return must be
                 # filed within 30 days after the revocation order date.
                 _invoice_in_period = bool(_eff and _rev and _invd and _eff <= _invd <= _rev)
-                _period_overlaps = True
+                # Fail closed (corrective §4): a missing/malformed claim period can
+                # NEVER satisfy the period-overlap test by default.
+                _period_overlaps = False
                 if _claim_period_start is not None and _eff and _rev:
                     _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 1), -1)
                     _period_overlaps = _claim_period_start <= _rev and _claim_period_end >= _eff

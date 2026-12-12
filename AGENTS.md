@@ -57,8 +57,10 @@ production gates and supply-chain pinning.
     filing dates; exact calendar date, deletion only after expiry), extended
     by the later of proceedings-final-disposal + 1 year, document
     `retention_until`, and legal holds. Statutory dates are PER-FY records via
-    the CA+step-up API (audited prev→new with reason + evidence ref); one FY's
-    value never affects another FY. Sweeps, purges and client deletion all
+    the CA+step-up API backed by REAL verified+substantively-reviewed evidence
+    (audited prev→new; fake refs rejected; approvals on affected FY jobs
+    invalidated atomically); read failures fail closed, never 'no date exists'.
+    One FY's value never affects another FY. Sweeps, purges and client deletion all
     honour it; protected clients are archived/soft-deleted, never destroyed.
 12. **Section 16 time limits are per-invoice against an explicit filing date.**
     16(4) deadline = 30 Nov following the invoice FY or annual-return
@@ -91,7 +93,9 @@ production gates and supply-chain pinning.
     rest, role-aware policy (CA >=12), single-use, session-revoking, and its
     (jobless) delivery actually dispatches: ENC1 payloads decrypt only in
     memory at dispatch, undecryptable/expired fail closed, and no token is
-    created unless delivery can be queued atomically; the SCHEDULER dispatches
+    created unless delivery can be queued atomically through a configured
+    provider (HTTPS mandatory in production; step-up factors are consumed
+    durably even when later checks reject); the SCHEDULER dispatches
     the outbox automatically every tick (no manual CA trigger). Login does
     equalised ~600k KDF work on every failure path (unknown/legacy/current/
     empty-hash); stored hashes are versioned

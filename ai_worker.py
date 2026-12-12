@@ -46,6 +46,10 @@ _REDACT_PATTERNS = [
     (re.compile(r"\b[A-Za-z]{5}[ -]?\d{4}[ -]?[A-Za-z]\b"), "[PAN]"),
     # IFSC: 4 bank letters, 0, 6 alphanumerics
     (re.compile(r"\b[A-Za-z]{4}0[A-Za-z0-9]{6}\b"), "[IFSC]"),
+    # Contextual bank account numbers (corrective §10): 9-12 digit values ONLY
+    # immediately after account keywords, so ordinary invoice numbers and
+    # monetary amounts without that context are never redacted.
+    (re.compile(r"(?i)\b((?:account|a/c|acct)(?:\s*(?:no|number|num))?\.?)\s*[:#-]?\s*\d[\d\s-]{6,16}\d"), r"\1 [BANK_ACCOUNT]"),
     # Aadhaar: spaced/hyphenated 4-4-4 groups (first digit 2-9), or bare 12-digit starting 2-9
     # not part of a longer number / decimal amount.
     (re.compile(r"\b[2-9]\d{3}[ -]\d{4}[ -]\d{4}\b"), "[AADHAAR]"),

@@ -73,6 +73,7 @@ class TestCorrective2API(unittest.TestCase):
         server.PROVIDER_URLS["whatsapp"] = f"http://127.0.0.1:{cls.pport}/send"
         cls.ca = Client(cls.port); cls.ca.login(*CA)
         cls.staff = Client(cls.port); cls.staff.login(*STAFF)
+        cls.ca2 = Client(cls.port); cls.ca2.login("ca2@sharmaca.in", "SharmaCA2@123")
 
     @classmethod
     def tearDownClass(cls):
@@ -99,12 +100,42 @@ class TestCorrective2API(unittest.TestCase):
     def _stepup(self, email, pw):
         return {"password": pw, "totp": server._totp_code(self._secret(email), int(time.time() // 30) + 1)}
 
-    def _record_date(self, cid, kind, date_v, fy=None, expect=201, **kw):
+    def _upload_statutory_evidence(self, job, inv, kind, date_v, fy=None, **meta_over):
+        """Real evidence-backed record (corrective §1): ca2 uploads the purpose
+        document, CA integrity-verifies + substantively reviews it."""
+        if kind in ("cancellation_order", "cancellation_effective", "revocation_order"):
+            purpose = "S16_EXCEPTION"
+            meta = {"cancellation_order_date": "2024-06-10", "cancellation_effective_date": "2024-01-01",
+                    "revocation_order_date": "2026-12-01"}
+            meta[{"cancellation_order": "cancellation_order_date",
+                  "cancellation_effective": "cancellation_effective_date",
+                  "revocation_order": "revocation_order_date"}[kind]] = date_v
+        else:
+            purpose = "STATUTORY_DATE"
+            meta = {"fy_start": fy, "date_value": date_v}
+        meta.update(meta_over)
+        code, up = self.ca2.call("POST", f"/api/jobs/{job}/evidence/upload",
+                                 {"filename": "statutory.pdf", "content_type": "application/pdf",
+                                  "content_base64": base64.b64encode(valid_pdf_bytes()).decode(),
+                                  "purpose": purpose, "supplier_gstin": "27AAKCS1234A1ZS",
+                                  "invoice_no": inv, "doc_type": "INV", **meta})
+        self.assertEqual(code, 201, up)
+        doc_id = up["evidence_id"]
+        code, _ = self.ca.call("POST", f"/api/jobs/{job}/evidence/{doc_id}/verify", {})
+        self.assertEqual(code, 200)
+        code, _ = self.ca.call("POST", f"/api/jobs/{job}/evidence/{doc_id}/substantive-verify",
+                               {"attestation": "Reviewed statutory evidence against portal records"})
+        self.assertEqual(code, 200)
+        return doc_id
+
+    def _record_date(self, cid, kind, date_v, fy=None, job=None, inv=None, evidence_ref=None, expect=201, **kw):
         # Retry across a TOTP window boundary if the current window's counter was
         # already consumed by an earlier step-up in this test class.
+        if evidence_ref is None:
+            evidence_ref = self._upload_statutory_evidence(job, inv, kind, date_v, fy=fy)
         for _attempt in range(3):
             body = {"kind": kind, "date": date_v, "fy_start": fy,
-                    "reason": "statutory date per portal records", "evidence_ref": "ev-ref-1",
+                    "reason": "statutory date per portal records", "evidence_ref": evidence_ref,
                     **self._stepup(CA[0], CA[1]), **kw}
             code, data = self.ca.call("POST", f"/api/clients/{cid}/statutory-dates", body)
             if code != 403 or data.get("code") != "STEPUP_REQUIRED":
@@ -140,40 +171,46 @@ class TestCorrective2API(unittest.TestCase):
     # -- §6/§7 statutory-date API ------------------------------------------
     def test_a_statutory_dates_api_validation_and_audit(self):
         cid, _job = self._make_client_job("StatDates Co", "27AABCW1111A1Z")
+        self._upload_pair(_job, "SD-1", "2024-08-15")
         # staff cannot record
         code, _ = self.staff.call("POST", f"/api/clients/{cid}/statutory-dates",
                                   {"kind": "annual_return_filed", "fy_start": 2025, "date": "2026-09-30",
                                    "reason": "portal filing", "evidence_ref": "ev-1"})
         self.assertEqual(code, 403)
-        # CA without step-up refused
+        # CA without step-up refused (valid evidence first, then step-up gate)
+        _doc = self._upload_statutory_evidence(_job, "SD-1", "annual_return_filed", "2026-09-30", fy=2025)
         code, data = self.ca.call("POST", f"/api/clients/{cid}/statutory-dates",
                                   {"kind": "annual_return_filed", "fy_start": 2025, "date": "2026-09-30",
-                                   "reason": "portal filing", "evidence_ref": "ev-1"})
+                                   "reason": "portal filing", "evidence_ref": _doc})
         self.assertEqual(code, 403); self.assertEqual(data.get("code"), "STEPUP_REQUIRED")
         # FY required for annual kinds; invalid kind/date/reason/evidence rejected
-        code, _ = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=None)
+        code, _ = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=None, evidence_ref="ev-ref-1")
         self.assertEqual(code, 422)
         _wait_next_window()
-        code, _ = self._record_date(cid, "bogus_kind", "2026-09-30", fy=2025)
+        code, _ = self._record_date(cid, "bogus_kind", "2026-09-30", fy=2025, evidence_ref="ev-ref-1")
         self.assertEqual(code, 422)
         _wait_next_window()
-        code, _ = self._record_date(cid, "annual_return_filed", "30-09-2026", fy=2025)
+        code, _ = self._record_date(cid, "annual_return_filed", "30-09-2026", fy=2025, evidence_ref="ev-ref-1")
         self.assertEqual(code, 422)
+        # fake evidence reference is rejected even with otherwise-valid input
+        _wait_next_window()
+        code, data = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2025, evidence_ref="ev-ref-1")
+        self.assertEqual(code, 422); self.assertEqual(data.get("code"), "EVIDENCE_INVALID")
         # valid record + audit with previous value on correction
         _wait_next_window()
-        code, data = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2025)
+        code, data = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2025, job=_job, inv="SD-1")
         self.assertEqual(code, 201, data)
         self.assertIsNone(data.get("previous"))
         _wait_next_window()
-        code, data = self._record_date(cid, "annual_return_filed", "2026-10-15", fy=2025)
+        code, data = self._record_date(cid, "annual_return_filed", "2026-10-15", fy=2025, job=_job, inv="SD-1")
         self.assertEqual(code, 201, data)
         self.assertEqual(data.get("previous"), "2026-09-30")
         # retrospective effective cancellation accepted via API
         _wait_next_window()
-        code, data = self._record_date(cid, "cancellation_order", "2024-06-10")
+        code, data = self._record_date(cid, "cancellation_order", "2024-06-10", job=_job, inv="SD-1")
         self.assertEqual(code, 201, data)
         _wait_next_window()
-        code, data = self._record_date(cid, "cancellation_effective", "2024-01-01")
+        code, data = self._record_date(cid, "cancellation_effective", "2024-01-01", job=_job, inv="SD-1")
         self.assertEqual(code, 201, data)
         # list + audit trail
         code, data = self.ca.call("GET", f"/api/clients/{cid}/statutory-dates")
@@ -207,33 +244,34 @@ class TestCorrective2API(unittest.TestCase):
         d = self._summary(job)
         self.assertEqual(d["summary"]["claim_ready_amount"], "1800.00")
         # FY2024 filed date must NOT affect FY2025-26 invoice
-        code, _ = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2024)
+        code, _ = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2024, job=job, inv="PF-1")
         self.assertEqual(code, 201)
         self.ca.call("POST", f"/api/jobs/{job}/run-reconciliation", {})
         self.assertEqual(self._summary(job)["summary"]["claim_ready_amount"], "1800.00")
         # FY2025 filed 2026-09-30 pulls deadline before intended filing (2026-11-20) -> blocked
         _wait_next_window()
-        code, _ = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2025)
+        code, _ = self._record_date(cid, "annual_return_filed", "2026-09-30", fy=2025, job=job, inv="PF-1")
         self.assertEqual(code, 201)
         self.ca.call("POST", f"/api/jobs/{job}/run-reconciliation", {})
         self.assertEqual(self._summary(job)["summary"]["claim_ready_amount"], "0.00")
         # correction to 2027-01-15 restores ordinary deadline 2026-11-30 -> ready again
         _wait_next_window()
-        code, data = self._record_date(cid, "annual_return_filed", "2027-01-15", fy=2025)
+        code, data = self._record_date(cid, "annual_return_filed", "2027-01-15", fy=2025, job=job, inv="PF-1")
         self.assertEqual(code, 201); self.assertEqual(data.get("previous"), "2026-09-30")
         self.ca.call("POST", f"/api/jobs/{job}/run-reconciliation", {})
         self.assertEqual(self._summary(job)["summary"]["claim_ready_amount"], "1800.00")
 
     def test_c_retention_per_fy_due_override_via_api(self):
-        cid, _ = self._make_client_job("RetFy Co", "27AABCW3333C1Z")
+        cid, _job = self._make_client_job("RetFy Co", "27AABCW3333C1Z")
+        self._upload_pair(_job, "RT-1", "2026-01-15")
         c = server.conn()
         c.execute("INSERT INTO jobs(id,firm_id,client_id,period,status,due_date,created_at)"
                   " VALUES('job-ret-fy17','firm-sharma',?,'2017-06','closed','2017-06-28',datetime('now'))", (cid,))
         c.commit(); c.close()
-        code, _ = self._record_date(cid, "annual_return_due", "2020-02-05", fy=2017)
+        code, _ = self._record_date(cid, "annual_return_due", "2020-02-05", fy=2017, job=_job, inv="RT-1")
         self.assertEqual(code, 201)
         _wait_next_window()
-        code, _ = self._record_date(cid, "annual_return_due", "2020-12-31", fy=2018)
+        code, _ = self._record_date(cid, "annual_return_due", "2020-12-31", fy=2018, job=_job, inv="RT-1")
         self.assertEqual(code, 201)
         # FY2017 deadline with override = 2026-02-05; on 2026-02-06 the job is deletable
         # (table date 2026-02-07 would still protect it; FY2018 override irrelevant).

@@ -30,6 +30,17 @@ def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+PRODUCTION_MODE = False
+
+
+def _is_production_mode():
+    """Single authoritative production-mode source (R10 corrective §5): the
+    --production startup flag (recorded in PRODUCTION_MODE by main(), which
+    also honours GST_ENV=production) OR the env var alone. Every production
+    gate (startup, webhook fallback, provider HTTPS) reads this one helper."""
+    return bool(PRODUCTION_MODE) or os.environ.get("GST_ENV") == "production"
+
+
 class WebhookClaimUnavailable(Exception):
     """Dedupe store unavailable (lock/IO) — caller must 503 for provider retry,
     never treat as a duplicate event (R10 corrective §9)."""
@@ -163,7 +174,7 @@ def _evidence_doc_valid(c, doc):
         return False
 
 
-PURPOSE_SPECIFIC = {"RCM_TAX_PAYMENT", "IMPORT_BOE", "IMPORT_IGST_PAYMENT", "ISD_DISTRIBUTION", "S16_EXCEPTION", "FILING_RECEIPT"}
+PURPOSE_SPECIFIC = {"RCM_TAX_PAYMENT", "IMPORT_BOE", "IMPORT_IGST_PAYMENT", "ISD_DISTRIBUTION", "S16_EXCEPTION", "FILING_RECEIPT", "STATUTORY_DATE"}
 
 
 def _verified_evidence_sets(c, firm_id, job_id):
@@ -230,6 +241,30 @@ class IdempotencyUnavailable(Exception):
     request BEFORE any side effect (R10 corrective §13)."""
 
 
+def _idem_reconcile(c, firm_id, key, endpoint):
+    """Reconcile a stale pending claim against already-committed side effects
+    (R10 corrective §9). For request-documents, the communication row carries
+    the idempotency key as its event_id: if it exists, the original operation
+    DID commit before the crash — reconstruct its response instead of
+    re-executing (which would duplicate the message). Returns a response dict
+    or None when no committed side effect is found (safe to reclaim)."""
+    if not endpoint.endswith(":request-documents"):
+        return None
+    _parts = endpoint.split(":")
+    if len(_parts) != 3:
+        return None
+    _jid = _parts[1]
+    _comm = c.execute("SELECT * FROM communications WHERE firm_id=? AND job_id=? AND event_id=? AND direction='out'"
+                      " ORDER BY created_at DESC LIMIT 1", (firm_id, _jid, key)).fetchone()
+    if not _comm:
+        return None
+    _job = c.execute("SELECT status FROM jobs WHERE id=? AND firm_id=?", (_jid, firm_id)).fetchone()
+    return {"sent": False, "queued": True,
+            "delivered": _comm["status"] in ("delivered", "provider_accepted"),
+            "channel": _comm["channel"], "to": _comm["to_addr"], "body": _comm["body"],
+            "status": _job["status"] if _job else None, "reconciled": True}
+
+
 def _idem_claim(c, firm_id, key, endpoint, req_hash):
     """Durable idempotency claim (R10 corrective §13). BEFORE any handler side
     effect, atomically persist a placeholder row (response_json='') and commit.
@@ -253,6 +288,13 @@ def _idem_claim(c, firm_id, key, endpoint, req_hash):
                     _age = 0
                 if _age < 600:
                     return "pending", row
+                # Stale reclaim is only safe after reconciling the original
+                # operation (corrective §9): if its side effect already committed
+                # (e.g. request-documents queued a communication under this key
+                # before a crash), replay that outcome instead of re-executing.
+                _recon = _idem_reconcile(c, firm_id, key, endpoint)
+                if _recon is not None:
+                    return "reconciled", _recon
                 c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
                           (firm_id, key, endpoint))
                 c.commit()
@@ -521,6 +563,11 @@ def _validate_document_structure(filename, raw):
 
 def _validate_purpose_meta(c, job_id, ikey, purpose, data):
     """Purpose-specific metadata binding (R9 WS2). Returns error string or None."""
+    # R10 corrective §7: canonicalise the filing_ack alias BEFORE any handler
+    # captures metadata, so persisted meta always stores `acknowledgement`
+    # (the key record-filing compares against) regardless of the input name.
+    if data.get("filing_ack") and not data.get("acknowledgement"):
+        data["acknowledgement"] = data["filing_ack"]
     inv = None
     for r in c.execute("SELECT * FROM invoices WHERE job_id=? AND source='books'", (job_id,)):
         if gst_engine.match_key({k: r[k] for k in r.keys()}) == ikey:
@@ -570,6 +617,19 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
             return "document_ref required for ISD distribution evidence"
         if (inv["isd_document_ref"] or "").strip() and ref != inv["isd_document_ref"].strip():
             return "document_ref does not match the invoice ISD reference"
+    elif purpose == "STATUTORY_DATE":
+        # Supporting evidence for per-FY statutory-date records (corrective §1):
+        # metadata must carry the exact FY + date value it supports.
+        try:
+            _fyv = int(data.get("fy_start"))
+        except Exception:
+            return "fy_start required in STATUTORY_DATE evidence metadata"
+        _dv = str(data.get("date_value") or data.get("date") or "").strip()
+        try:
+            if datetime.strptime(_dv, "%Y-%m-%d").strftime("%Y-%m-%d") != _dv:
+                raise ValueError
+        except Exception:
+            return "date_value (YYYY-MM-DD) required in STATUTORY_DATE evidence metadata"
     elif purpose == "FILING_RECEIPT":
         # Verified filing receipt (R10 corrective §3): binds a portal filing date
         # + acknowledgement to this job/invoice carrier. Upload alone proves
@@ -614,10 +674,14 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
         _client = c.execute("SELECT cancellation_order_date,cancellation_effective_date,revocation_order_date,"
                             " cancellation_date,revocation_date FROM clients WHERE id=?",
                             (_job_row["client_id"],)).fetchone() if _job_row else None
-        for _key, _col in (("cancellation_order_date", "cancellation_order_date"),
-                           ("cancellation_effective_date", "cancellation_effective_date"),
-                           ("revocation_order_date", "revocation_order_date")):
-            if _client and (_client[_col] or "") and data.get(_key) and str(data.get(_key)).strip() != str(_client[_col]).strip():
+        # Authoritative source is the per-FY statutory_dates record set (corrective
+        # §1); legacy client columns are fallback only when no record exists.
+        _smap = _statutory_date_map(c, _job_row["client_id"]) if _job_row else {}
+        for _key, _col, _kind in (("cancellation_order_date", "cancellation_order_date", "cancellation_order"),
+                                  ("cancellation_effective_date", "cancellation_effective_date", "cancellation_effective"),
+                                  ("revocation_order_date", "revocation_order_date", "revocation_order")):
+            _expected = _sd_value(_smap, _kind, 0) or ((_client[_col] or "") if _client else "")
+            if _expected and data.get(_key) and str(data.get(_key)).strip() != str(_expected).strip():
                 return f"{_key} does not match the client's recorded statutory date"
     return None
 
@@ -726,6 +790,9 @@ def _stepup_ok(c, user, data):
     if accepted is not None:
         if accepted > 0:
             c.execute("UPDATE users SET mfa_last_counter=? WHERE id=?", (accepted, user["id"]))
+            # R10 corrective §8: persist factor consumption IMMEDIATELY. A later
+            # authorization rejection must never roll this back and allow replay.
+            c.commit()
         return True
     recovery = str(data.get("recovery_code") or "").strip()
     if recovery:
@@ -733,6 +800,7 @@ def _stepup_ok(c, user, data):
                        (user["id"], sha256_hex(recovery.upper()))).fetchone()
         if rh:
             c.execute("UPDATE mfa_recovery_codes SET used_at=datetime('now') WHERE id=?", (rh["id"],))
+            c.commit()  # durable single-use consumption (see above)
             return True
     return False
 
@@ -1754,13 +1822,13 @@ STATUTORY_FY_KINDS = {"annual_return_due", "annual_return_filed", "proceedings_d
 
 def _statutory_date_map(c, client_id):
     """Per-FY statutory date records (R10 corrective §7): {(kind, fy_start): row}.
-    Event kinds (cancellation/revocation) use fy_start=0."""
+    Event kinds (cancellation/revocation) use fy_start=0.
+    Fail-closed (corrective §2): read failures PROPAGATE — a failed lookup must
+    never be treated as 'no statutory date exists', which could shorten
+    retention or grant eligibility on incomplete data."""
     out = {}
-    try:
-        for r in c.execute("SELECT * FROM statutory_dates WHERE client_id=?", (client_id,)):
-            out[(r["kind"], int(r["fy_start"] or 0))] = dict(r)
-    except Exception:
-        pass
+    for r in c.execute("SELECT * FROM statutory_dates WHERE client_id=?", (client_id,)):
+        out[(r["kind"], int(r["fy_start"] or 0))] = dict(r)
     return out
 
 
@@ -2124,6 +2192,20 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
             c.execute("UPDATE communications SET status='queued', claim_token='', claimed_at='' WHERE id=?", (m["id"],))
             c.commit()
             continue
+        if _is_production_mode() and url.startswith("http://"):
+            # Never send decrypted reset payloads (or any comms) over cleartext
+            # in production (corrective §6): fail closed, nothing dispatched.
+            attempts = (m["attempts"] or 0) + 1
+            new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
+            c.execute("UPDATE communications SET status=?, attempts=?, claim_token='',"
+                      " last_error='production provider delivery requires HTTPS; refused HTTP' WHERE id=?",
+                      (new_status, attempts, m["id"]))
+            audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
+                  "production HTTPS required for provider delivery; nothing sent")
+            if new_status == "dead_letter":
+                dead += 1
+            c.commit()
+            continue
         _send_body = m["body"]
         if "ENC1:" in (m["body"] or ""):
             # Decrypt ONLY in memory, immediately before provider delivery;
@@ -2405,6 +2487,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [dict(r) for r in c.execute("SELECT * FROM audit_checkpoints WHERE firm_id=? ORDER BY created_at DESC LIMIT 20", (firm,))]
                 for _r in rows:
                     _r["entry_count"] = _r.get("firm_count") or 0  # never expose global chain volume to a firm
+                    _r.pop("upto_audit_id", None)  # global sequence ID must never leak to tenants (§11)
                 return self.send_json({"checkpoints": rows, "chain_ok": verify_chain_detailed(c)["ok"]})
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "evidence":
                 doc = c.execute("SELECT * FROM evidence_documents WHERE id=? AND firm_id=?", (parts[2], firm)).fetchone()
@@ -2737,7 +2820,7 @@ class Handler(BaseHTTPRequestHandler):
                 _cp_row = c.execute("SELECT * FROM audit_checkpoints WHERE id=?", (cid,)).fetchone()
                 _exp_status, _exp_err = _apply_checkpoint_export(c, _cp_row)
                 c.commit()
-                return self.send_json({"checkpoint_id": cid, "upto_audit_id": det["upto_id"],
+                return self.send_json({"checkpoint_id": cid,
                                        "head_hash": det["head_hash"], "entry_count": _firm_count,
                                        "checkpoint_hash": cp_hash, "chain_ok": det["ok"],
                                        "export_status": _exp_status, "export_error": _exp_err or None}, 201)
@@ -2828,7 +2911,36 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "reason (>=5 chars) required for statutory-date changes", "code": "REASON_REQUIRED"}, 422)
                 evidence_ref = str(data.get("evidence_ref") or "").strip()
                 if not evidence_ref:
-                    return self.send_json({"error": "evidence_ref (supporting evidence reference) required", "code": "EVIDENCE_REF_REQUIRED"}, 422)
+                    return self.send_json({"error": "evidence_ref (supporting evidence document id) required", "code": "EVIDENCE_REF_REQUIRED"}, 422)
+                # Evidence-backed overrides only (corrective §1): a REAL document
+                # bound to this firm+client, integrity-verified (bytes+hash),
+                # CA-substantively-reviewed, correct purpose, and metadata whose
+                # FY/date scope exactly matches the date being recorded.
+                _ev = c.execute("SELECT * FROM evidence_documents WHERE id=? AND firm_id=?", (evidence_ref, firm)).fetchone()
+                if not _ev:
+                    return self.send_json({"error": "evidence_ref does not reference a real evidence document in this firm", "code": "EVIDENCE_INVALID"}, 422)
+                if _ev["client_id"] != parts[2]:
+                    return self.send_json({"error": "supporting evidence belongs to a different client", "code": "EVIDENCE_INVALID"}, 422)
+                if not _evidence_doc_valid(c, _ev):
+                    return self.send_json({"error": "supporting evidence is unverified or its bytes no longer match its hash", "code": "EVIDENCE_INVALID"}, 422)
+                if not _ev["substantive_verified_at"]:
+                    return self.send_json({"error": "supporting evidence requires separate CA substantive review", "code": "EVIDENCE_INVALID"}, 422)
+                _want_purpose = "S16_EXCEPTION" if kind in ("cancellation_order", "cancellation_effective", "revocation_order") else "STATUTORY_DATE"
+                if (_ev["purpose"] or "") != _want_purpose:
+                    return self.send_json({"error": f"supporting evidence purpose must be {_want_purpose} for kind {kind}", "code": "EVIDENCE_INVALID"}, 422)
+                try:
+                    _evm = json.loads(_ev["meta_json"] or "{}")
+                except Exception:
+                    _evm = {}
+                if kind in STATUTORY_FY_KINDS:
+                    if str(_evm.get("fy_start")) != str(fy_start) or str(_evm.get("date_value") or "") != _date_v:
+                        return self.send_json({"error": "supporting evidence metadata (fy_start/date_value) does not match the date being recorded", "code": "EVIDENCE_INVALID"}, 422)
+                else:
+                    _meta_key = {"cancellation_order": "cancellation_order_date",
+                                 "cancellation_effective": "cancellation_effective_date",
+                                 "revocation_order": "revocation_order_date"}[kind]
+                    if str(_evm.get(_meta_key) or "") != _date_v:
+                        return self.send_json({"error": f"supporting evidence metadata ({_meta_key}) does not match the date being recorded", "code": "EVIDENCE_INVALID"}, 422)
                 if not _stepup_ok(c, user, data):
                     audit(c, firm, None, actor, "statutory_date_rejected_no_stepup", f"client={parts[2]} kind={kind} fy={fy_start}")
                     c.commit()
@@ -2846,9 +2958,49 @@ class Handler(BaseHTTPRequestHandler):
                            json.dumps(_scope), evidence_ref[:200], reason[:300], actor))
                 audit(c, firm, None, actor, "statutory_date_recorded",
                       f"client={parts[2]} kind={kind} fy={fy_start} prev={_prev_v or 'none'} new={_date_v} evidence_ref={evidence_ref[:80]} reason={reason[:80]}")
+                # Atomic consistency (corrective §3): rerun every affected job and
+                # invalidate its approval where one exists — all in THIS transaction.
+                # Any recalculation failure rolls back the date change itself.
+                _affected, _invalidated = [], []
+                try:
+                    for _job in [dict(r) for r in c.execute(
+                            "SELECT * FROM jobs WHERE client_id=? AND firm_id=? ORDER BY period", (parts[2], firm))]:
+                        if kind == "annual_return_filed":
+                            # Affects any job CLAIMING invoices of this FY (the claim
+                            # period itself may be later) — select by invoice FY.
+                            _inv_dates = [r[0] for r in c.execute(
+                                "SELECT date FROM invoices WHERE job_id=? AND source='books'", (_job["id"],))]
+                            _fys = set()
+                            for _d in _inv_dates:
+                                try:
+                                    _iy, _im = int(str(_d)[:4]), int(str(_d)[5:7])
+                                    _fys.add(_iy if _im >= 4 else _iy - 1)
+                                except Exception:
+                                    pass
+                            if fy_start not in _fys:
+                                continue
+                        elif kind in STATUTORY_FY_KINDS:
+                            _jy, _jm = map(int, str(_job["period"]).split("-")[:2])
+                            if (_jy if _jm >= 4 else _jy - 1) != fy_start:
+                                continue
+                        _had_approval = (_job["status"] == "approved" or bool(c.execute(
+                            "SELECT 1 FROM approvals WHERE job_id=? AND invalidated_at IS NULL", (_job["id"],)).fetchone()))
+                        _run_reconciliation(c, firm, _job["id"], actor)
+                        _affected.append(_job["id"])
+                        if _had_approval and invalidate_approval(
+                                c, firm, _job["id"], actor,
+                                f"statutory date {kind} fy={fy_start} changed {_prev_v or 'none'}->{_date_v}"):
+                            _invalidated.append(_job["id"])
+                except Exception as _rex:
+                    c.rollback()
+                    return self.send_json({"error": f"statutory date recalculation failed ({_rex}); date was NOT recorded",
+                                            "code": "RECALCULATION_FAILED"}, 500)
+                audit(c, firm, None, actor, "statutory_date_approvals_invalidated",
+                      f"client={parts[2]} kind={kind} fy={fy_start} affected_jobs={len(_affected)} invalidated={_invalidated}")
                 c.commit()
                 return self.send_json({"recorded": True, "kind": kind, "fy_start": fy_start,
-                                       "date": _date_v, "previous": _prev_v or None}, 201)
+                                       "date": _date_v, "previous": _prev_v or None,
+                                       "affected_jobs": _affected, "invalidated_approvals": _invalidated}, 201)
 
             if parts == ["api", "admin", "destructive-preview"]:
                 if user["role"] != "ca":
@@ -2947,6 +3099,12 @@ class Handler(BaseHTTPRequestHandler):
                     if _idem_kind == "replay":
                         self._idem_replay = True
                         return self.send_json(json.loads(_idem_row["response_json"]))
+                    if _idem_kind == "reconciled":
+                        # Original side effect already committed: complete the
+                        # placeholder with the reconstructed response and replay it.
+                        self._idem_replay = True
+                        _idem_complete(c, firm, idem_key, endpoint, req_hash, json.dumps(_idem_row))
+                        return self.send_json(_idem_row)
                     self._idem_spec = (firm, idem_key, endpoint, req_hash)
 
                 # D-19 terminal-state guard: no endpoint may mutate a closed job,
@@ -3189,7 +3347,7 @@ class Handler(BaseHTTPRequestHandler):
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
                             _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date",
                                                   "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
-                                                  "filing_date", "acknowledgement") if data.get(k) is not None}
+                                                  "filing_date", "acknowledgement", "fy_start", "date_value") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
                                               ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
@@ -3298,7 +3456,7 @@ class Handler(BaseHTTPRequestHandler):
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
                             _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date",
                                                   "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
-                                                  "filing_date", "acknowledgement") if data.get(k) is not None}
+                                                  "filing_date", "acknowledgement", "fy_start", "date_value") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor,
                                               invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
@@ -3653,7 +3811,15 @@ class Handler(BaseHTTPRequestHandler):
                 _candidate = secrets.token_urlsafe(32)
                 _enc_body = _encrypt_reset_payload(_candidate)
                 _test_exposed = bool(RESET_TOKEN_EXPOSED_FOR_TESTS)
-                if _queued >= 3 or (_enc_body is None and not _test_exposed):
+                # Genuinely deliverable or no token (corrective §6): encryption key
+                # alone is not enough — a usable email provider (URL + secret, and
+                # HTTPS in production) must exist before issuing/superseding a token.
+                _prov_url = PROVIDER_URLS.get("email", "")
+                _provider_ok = bool(_prov_url and PROVIDER_SECRET)
+                if _is_production_mode() and _prov_url.startswith("http://"):
+                    _provider_ok = False
+                _can_deliver = (_enc_body is not None and _provider_ok) or _test_exposed
+                if _queued >= 3 or not _can_deliver:
                     audit(c, u["firm_id"], None, email, "password_reset_throttled",
                           f"outbox_capacity={_queued} delivery_configured={_enc_body is not None} (no token created)")
                     c.commit()
@@ -3718,7 +3884,7 @@ class Handler(BaseHTTPRequestHandler):
             row = c.execute("SELECT secret_text, revoked_at FROM firm_webhook_secrets WHERE firm_id=?", (firm_id,)).fetchone()
             if row:
                 return "" if row["revoked_at"] else row["secret_text"]
-        if os.environ.get("GST_ENV") == "production":
+        if _is_production_mode():
             return ""
         return WEBHOOK_SECRET
 
@@ -4048,6 +4214,23 @@ class Handler(BaseHTTPRequestHandler):
                 _scope = {"action": "delete-client", "client_id": cid, "job_ids": sorted(r["id"] for r in _job_rows)}
                 if not _consume_confirm_token(c, user["firm_id"], f"{user['name']} <{user['email']}>", data.get("confirm_token") or "", _scope):
                     return self.send_json({"error": "valid destructive-preview confirmation token required for this exact client scope", "code": "CONFIRMATION_REQUIRED"}, 403)
+                # R10 corrective §13: bulk client deletion (>10 jobs, same threshold
+                # as purge-closed) additionally requires a DISTINCT second CA with
+                # fresh step-up, bound to this exact client/job scope by the audit.
+                if len(_job_rows) > 10:
+                    _second = c.execute("SELECT * FROM users WHERE email=? AND firm_id=? AND role='ca'",
+                                        ((data.get("second_ca_email") or "").strip().lower(), user["firm_id"])).fetchone()
+                    if not _second or _second["id"] == user["id"] or not _stepup_ok(
+                            c, _second, {"password": data.get("second_ca_password") or "",
+                                         "totp": data.get("second_ca_totp") or "",
+                                         "recovery_code": data.get("second_ca_recovery_code") or ""}):
+                        audit(c, user["firm_id"], None, f"{user['name']} <{user['email']}>", "client_delete_rejected_no_second_ca",
+                              f"client={cid} jobs={len(_job_rows)}")
+                        c.commit()
+                        return self.send_json({"error": "bulk client deletion (>10 jobs) requires a distinct second CA approval with step-up",
+                                                "code": "DUAL_APPROVAL_REQUIRED"}, 403)
+                    audit(c, user["firm_id"], None, f"{user['name']} <{user['email']}>", "client_delete_second_ca_approved",
+                          f"client={cid} jobs={len(_job_rows)} second={_second['email']}")
                 if any(not _job_deletable(c, _j) for _j in _job_rows):
                     # R10 §1: statutory records remain protected -> archive, never hard-delete
                     c.execute("UPDATE clients SET active=0, deleted_at=datetime('now') WHERE id=?", (cid,))
@@ -4104,7 +4287,7 @@ def _export_checkpoint_row(c, cp):
             return "failed", "checkpoint dir inside DB directory refused"
         os.makedirs(_resolved, exist_ok=True)
         _created = cp["created_at"] or ""
-        _cp_file = os.path.join(_resolved, f"checkpoint-{_created.replace(':', '').replace(' ', 'T')}.json")
+        _cp_file = os.path.join(_resolved, f"checkpoint-{_created.replace(':', '').replace(' ', 'T')}-{cp['id']}.json")
         with open(_cp_file, "w") as _f:
             json.dump({"upto_id": cp["upto_audit_id"], "head_hash": cp["head_hash"],
                        "count": cp["entry_count"], "checkpoint_hash": cp["checkpoint_hash"],
@@ -4209,6 +4392,7 @@ def main():
     ap.add_argument("--no-scheduler", action="store_true")
     args = ap.parse_args()
     production = args.production or os.environ.get("GST_ENV") == "production"
+    globals()["PRODUCTION_MODE"] = bool(production)  # single source for webhook/provider gates (§5)
     demo_mode = args.demo_mode or args.seed
     c = conn()
     migrate(c)
