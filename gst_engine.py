@@ -335,13 +335,12 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     # normalised key must never authorise a different raw invoice.
     resolved_blockers = set(resolved_blockers or set())
     rcm_verified_keys = set(rcm_verified_keys or set())
-    # R9 WS2: purpose-specific sets. Legacy verified_evidence_keys is honoured only
-    # as a fallback for both import requirements when purpose sets are not supplied
-    # by the caller (direct engine tests); the server always passes purpose sets.
-    _legacy_vk = set(verified_evidence_keys or set())
-    import_boe_keys = set(import_boe_keys or set()) or _legacy_vk
-    import_igst_keys = set(import_igst_keys or set()) or _legacy_vk
-    isd_verified_keys = set(isd_verified_keys or set()) or _legacy_vk
+    # R10 WS4: NO generic fallback. Only purpose-specific verified sets may satisfy
+    # import/ISD gates - verified_evidence_keys is accepted for signature
+    # compatibility but deliberately has no eligibility effect.
+    import_boe_keys = set(import_boe_keys or set())
+    import_igst_keys = set(import_igst_keys or set())
+    isd_verified_keys = set(isd_verified_keys or set())
     books = aggregate_line_rows(list(books))
     portal = aggregate_line_rows(list(portal))
     portal_by_key = {}

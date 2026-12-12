@@ -135,7 +135,7 @@ class TestR8Evidence(unittest.TestCase):
         _pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
                 b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
                 b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-                b"trailer<</Root 1 0 R>>\n%%EOF\n")
+                b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
         code, up = self.staff.call("POST", f"/api/jobs/{job}/evidence/upload",
                                    {"filename": "challan.pdf", "content_type": "application/pdf",
                                     "content_base64": base64.b64encode(_pdf).decode(),

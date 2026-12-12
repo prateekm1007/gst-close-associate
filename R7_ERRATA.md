@@ -1,5 +1,14 @@
 # R7 Errata (recorded in R8, history not rewritten)
 
+> **SUPERSEDING CORRECTION (R10, append-only):** the SHA/runs/counts in the
+> body below are themselves wrong and are superseded by this note: R7 final
+> SHA is `275cf1bb54fb55b6531b9ffeabb24b3481a62aeb`; R7 CI runs are
+> `48986336473` (r7) and `48986339957` (main), both `completed/success`;
+> **113 tests per Python version** (3.10/3.11/3.12). The `76d182a…` SHA and
+> runs `48983750915`/`48983754653` cited below belong to the **R6** release.
+> The RCM/collision coverage overstated claims in the body were superseded
+> by R8/R9/R10 work and stand as historical inaccuracies of the R7 report.
+
 The R7 report (`R7_REPORT.md` at the R7 release) contained the following inaccuracies, corrected here without altering the R7 commits:
 
 - **Final SHA:** the verified R7 final SHA is `76d182a68d82e75cc8e52893c0e381bc60245f1d` (the SHA both `main` and `r7` pointed to after the R7 release; preserved as R8's base).

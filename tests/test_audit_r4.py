@@ -42,8 +42,12 @@ class TestAuditR4(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         # wrong checkpoint hash (tamper the checkpoint file)
         import json
-        cp_bad = json.load(open(cp)); cp_bad["checkpoint_hash"] = "0" * 64
-        bad_cp = os.path.join(self.ext, "cp-bad.json"); json.dump(cp_bad, open(bad_cp, "w"))
+        with open(cp) as _f:
+            cp_bad = json.load(_f)
+        cp_bad["checkpoint_hash"] = "0" * 64
+        bad_cp = os.path.join(self.ext, "cp-bad.json")
+        with open(bad_cp, "w") as _f:
+            json.dump(cp_bad, _f)
         r = self._cli("--db", self.db, "--checkpoint", bad_cp)
         self.assertEqual(r.returncode, 1)
         # truncated history (delete tail rows beyond a fresh checkpoint)

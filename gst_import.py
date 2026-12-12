@@ -54,13 +54,26 @@ MATERIAL_TOKENS = ("tax", "amount", "value", "gstin", "itc", "credit", "blocked"
                    "boe", "isd", "rcm", "tds", "withhold", "exempt", "composition")
 
 
-def material_unknowns(names):
-    out = []
+HARMLESS_NORMS = {"notes", "note", "remarks", "remark", "comment", "comments",
+                  "internalnote", "internalnotes", "fileref", "filename", "sourcefile",
+                  "createdby", "updatedby", "rowid", "srno", "slno", "sno"}
+
+
+def classify_unknowns(names):
+    """R10 WS4: explicit allowlist policy (replaces keyword-only detection).
+    Returns (quarantine, harmless): a field is harmless ONLY if its normalised
+    name is on the explicit allowlist. Every other unknown field quarantines -
+    financially relevant fields can never silently disappear by token evasion."""
+    quarantine, harmless = [], []
     for u in names or []:
         norm = re.sub(r"[^a-z0-9]", "", str(u).lower())
-        if any(t in norm for t in MATERIAL_TOKENS):
-            out.append(u)
-    return sorted(out)
+        (harmless if norm in HARMLESS_NORMS else quarantine).append(u)
+    return sorted(quarantine), sorted(harmless)
+
+
+def material_unknowns(names):
+    # back-compat alias: now returns the quarantine list under the allowlist policy
+    return classify_unknowns(names)[0]
 
 
 _CANON_BY_NORM = {re.sub(r"[^a-z0-9]", "", f): f for f in CANONICAL_FIELDS}

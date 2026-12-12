@@ -9,7 +9,7 @@ from test_api import Client, CA, STAFF
 
 VERDE = "job-cl-verde-2026-11"
 IMPORT_BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,import_flag,boe_no,import_igst_ref\n"
-                "IMP-9,2026-11-05,,Foreign Supplier,100000.00,0.00,0.00,18000.00,118000.00,18,,Y,BOE-9,IGST-9\n")
+                "IMP-9,2026-11-05,,Foreign Supplier,100000.00,0.00,0.00,18000.00,118000.00,18,,Y,BOE-9,12345678901234\n")
 
 
 class TestEligibilityServer(unittest.TestCase):
@@ -49,12 +49,19 @@ class TestEligibilityServer(unittest.TestCase):
         self.ca.call("POST", f"/api/jobs/{VERDE}/run-reconciliation", {})
         _, d = self.ca.call("GET", f"/api/jobs/{VERDE}")
         self.assertEqual(d["summary"]["claim_ready_amount"], "0.00")
-        # purpose-bound BoE + IGST payment documents, integrity-verified and CA-substantively reviewed
+        # purpose-bound BoE + IGST payment documents, integrity-verified and CA-substantively reviewed.
+        # IGST doc now also carries payment_date + igst-only tax_split (R10 metadata completeness).
+        _pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+                b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+                b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
+                b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
         for purpose, extra in (("IMPORT_BOE", {"boe_no": "BOE-9"}),
-                               ("IMPORT_IGST_PAYMENT", {"amount": 18000, "challan_ref": "12345678901234"})):
+                               ("IMPORT_IGST_PAYMENT", {"amount": 18000, "challan_ref": "12345678901234",
+                                                        "payment_date": "2026-11-20",
+                                                        "tax_split": {"cgst": 0, "sgst": 0, "igst": 18000, "cess": 0}})):
             code, up = self.staff.call("POST", f"/api/jobs/{VERDE}/exceptions/{exc['id']}/upload-evidence",
                                        {"filename": "doc.pdf", "content_type": "application/pdf",
-                                        "content_base64": base64.b64encode(b"%PDF-import-doc-bytes-0123456789").decode(),
+                                        "content_base64": base64.b64encode(_pdf).decode(),
                                         "purpose": purpose, **extra})
             self.assertEqual(code, 201, up)
             code, _ = self.ca.call("POST", f"/api/jobs/{VERDE}/exceptions/{exc['id']}/verify-evidence",

@@ -39,7 +39,8 @@ class TestBackupR5(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         enc = [f for f in os.listdir(out_dir) if f.endswith(".db.enc")]
         self.assertEqual(len(enc), 1)
-        manifest = json.load(open(os.path.join(out_dir, enc[0] + ".manifest.json")))
+        with open(os.path.join(out_dir, enc[0] + ".manifest.json")) as _f:
+            manifest = json.load(_f)
         self.assertEqual(os.path.realpath(manifest["source_db"]), os.path.realpath(self.db))
         self.assertTrue(manifest["encrypted"])
         # restore to isolated path + integrity + chain

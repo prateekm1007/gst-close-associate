@@ -77,14 +77,17 @@ class TestEncryptionAndAudit(unittest.TestCase):
         data_dir = os.path.join(self.tmp, "data"); os.makedirs(data_dir, exist_ok=True)
         backup_dir = os.path.join(self.tmp, "data", "backups"); os.makedirs(backup_dir, exist_ok=True)
         # key beside the data -> FAIL
-        bad_key = os.path.join(data_dir, "k.key"); open(bad_key, "wb").write(os.urandom(32))
+        bad_key = os.path.join(data_dir, "k.key")
+        with open(bad_key, "wb") as _f:
+            _f.write(os.urandom(32))
         r = subprocess.run([sys.executable, os.path.join(ROOT, "encryption_check.py"),
                             "--data-dir", data_dir, "--backup-dir", backup_dir, "--key-file", bad_key,
                             "--encrypted-root", self.tmp], capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stdout)
         # correct layout -> PASS
         good_key = os.path.join(self.tmp, "keys", "k.key"); os.makedirs(os.path.dirname(good_key), exist_ok=True)
-        open(good_key, "wb").write(os.urandom(32))
+        with open(good_key, "wb") as _f:
+            _f.write(os.urandom(32))
         tmp_dir = os.path.join(self.tmp, "tmp"); os.makedirs(tmp_dir, exist_ok=True)
         db_path = os.path.join(data_dir, "live.db"); open(db_path, "w").close()
         r = subprocess.run([sys.executable, os.path.join(ROOT, "encryption_check.py"),

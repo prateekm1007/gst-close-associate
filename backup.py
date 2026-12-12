@@ -103,14 +103,30 @@ def do_backup(args):
                          "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                          "warning": "PLAINTEXT backup - do not store without volume encryption"})
     _tmp_dest = dest + f".tmp-{uuid.uuid4().hex}"
-    with open(_tmp_dest, "wb") as _f:
-        _f.write(payload)
-    os.replace(_tmp_dest, dest)  # atomic publish: no partial backup visible
-    mpath = dest + ".manifest.json"
-    _tmp_m = mpath + f".tmp-{uuid.uuid4().hex}"
-    with open(_tmp_m, "w") as f:
-        json.dump(manifest, f, indent=2)
-    os.replace(_tmp_m, mpath)
+    _tmp_m = None
+    try:
+        with open(_tmp_dest, "wb") as _f:
+            _f.write(payload)
+        os.replace(_tmp_dest, dest)  # atomic publish: no partial backup visible
+        mpath = dest + ".manifest.json"
+        _tmp_m = mpath + f".tmp-{uuid.uuid4().hex}"
+        with open(_tmp_m, "w") as f:
+            json.dump(manifest, f, indent=2)
+        os.replace(_tmp_m, mpath)
+    except Exception:
+        # R10 WS9: guaranteed cleanup - no temp leftovers, and a published backup
+        # whose manifest failed is removed (never a manifest-less "successful" backup)
+        for _p in (_tmp_dest, _tmp_m):
+            try:
+                if _p:
+                    os.remove(_p)
+            except Exception:
+                pass
+        try:
+            os.remove(dest)
+        except Exception:
+            pass
+        raise
     print(f"backup: {dest} encrypted={manifest['encrypted']} sha256={manifest['sha256'][:16]}...")
     print(f"manifest: {mpath}")
     if manifest["encrypted"]:

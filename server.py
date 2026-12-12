@@ -274,17 +274,86 @@ _MAGIC_BY_EXT = {".pdf": b"%PDF-", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jp
 
 
 def _validate_pdf_structure(raw):
-    """Structural PDF check (R9 WS3): header + EOF marker + object structure.
-    A prefix-only payload (e.g. b'%PDF-challan') is NOT a valid PDF."""
-    if not raw or len(raw) < 100:
+    """Real PDF structural validation (R10 WS2): header version, EOF marker,
+    startxref, balanced object/endobj pairs and a trailer/XRef. Prefix-only
+    payloads (e.g. b'%PDF-challan') fail."""
+    if not raw or len(raw) < 120:
         return False
     if not re.match(rb"%PDF-\d\.\d", raw[:8]):
         return False
-    if b"%%EOF" not in raw[-2048:]:
+    tail = raw[-2048:]
+    if b"%%EOF" not in tail or b"startxref" not in tail:
         return False
-    if b"obj" not in raw[:8192]:
+    objs = len(re.findall(rb"\d+\s+\d+\s+obj\b", raw))
+    endobjs = raw.count(b"endobj")
+    if objs < 1 or objs != endobjs:
+        return False
+    if b"trailer" not in raw and b"/XRef" not in raw:
         return False
     return True
+
+
+def _validate_png_structure(raw):
+    import struct as _struct, zlib as _zlib
+    if not raw or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    pos, seen_ihdr, seen_iend = 8, False, False
+    while pos + 8 <= len(raw):
+        (length,) = _struct.unpack(">I", raw[pos:pos + 4])
+        ctype = raw[pos + 4:pos + 8]
+        end = pos + 8 + length + 4
+        if end > len(raw) or length > 10_000_000:
+            return False
+        (crc_stored,) = _struct.unpack(">I", raw[pos + 8 + length:end])
+        if _zlib.crc32(raw[pos + 4:pos + 8 + length]) & 0xFFFFFFFF != crc_stored:
+            return False
+        if ctype == b"IHDR":
+            if seen_ihdr or length != 13:
+                return False
+            seen_ihdr = True
+        if ctype == b"IEND":
+            seen_iend = True
+            return seen_ihdr and end == len(raw)
+        pos = end
+    return False
+
+
+def _validate_jpeg_structure(raw):
+    if not raw or not raw.startswith(b"\xff\xd8"):
+        return False
+    pos, seen_sof, seen_sos = 2, False, False
+    while pos + 1 < len(raw):
+        if raw[pos] != 0xFF:
+            return False
+        marker = raw[pos + 1]
+        if marker == 0xD9:  # EOI
+            return seen_sof and seen_sos and pos + 2 == len(raw)
+        if marker == 0xD8 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+            pos += 2
+            continue
+        if pos + 4 > len(raw):
+            return False
+        seglen = (raw[pos + 2] << 8) | raw[pos + 3]
+        if marker == 0xDA:  # SOS: entropy data follows until EOI
+            seen_sos = True
+            return seen_sof and raw.rstrip(b"\r\n\t ").endswith(b"\xff\xd9")
+        if marker in (0xC0, 0xC1, 0xC2):
+            seen_sof = True
+        if seglen < 2 or pos + 2 + seglen > len(raw):
+            return False
+        pos += 2 + seglen
+    return False
+
+
+def _validate_document_structure(filename, raw):
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext == ".pdf":
+        return _validate_pdf_structure(raw)
+    if ext == ".png":
+        return _validate_png_structure(raw)
+    if ext in (".jpg", ".jpeg"):
+        return _validate_jpeg_structure(raw)
+    return False
 
 
 def _validate_purpose_meta(c, job_id, ikey, purpose, data):
@@ -300,7 +369,9 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
         boe = str(data.get("boe_no") or "").strip()
         if not boe:
             return "boe_no metadata required for IMPORT_BOE evidence"
-        if (inv["boe_no"] or "").strip() and boe != inv["boe_no"].strip():
+        if not (inv["boe_no"] or "").strip():
+            return "invoice has no bill-of-entry number to bind this evidence to"
+        if boe != inv["boe_no"].strip():
             return "boe_no does not match the invoice's bill of entry"
     elif purpose == "IMPORT_IGST_PAYMENT":
         try:
@@ -309,8 +380,27 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
             return "amount (IGST paid) required and must be numeric"
         if amount <= 0 or abs(amount - abs(D(inv["igst"] or 0))) > D("1.00"):
             return "amount must equal the invoice IGST amount (tolerance Rs 1)"
-        if not str(data.get("challan_ref") or "").strip():
-            return "challan_ref required for IGST payment evidence"
+        _pd = str(data.get("payment_date") or "").strip()
+        try:
+            if datetime.strptime(_pd, "%Y-%m-%d").strftime("%Y-%m-%d") != _pd:
+                raise ValueError
+        except Exception:
+            return "payment_date must be a valid YYYY-MM-DD date"
+        _challan = str(data.get("challan_ref") or "").strip()
+        if not re.fullmatch(r"(\d{14,18}|CPIN\d{14,16})", _challan or "", re.IGNORECASE):
+            return "challan_ref must be a CIN (14-18 digits) or CPIN reference"
+        _inv_ref = (inv["import_igst_ref"] or "").strip()
+        if _inv_ref and _challan != _inv_ref:
+            return "challan_ref does not match the invoice's recorded IGST payment reference"
+        _split = data.get("tax_split") or {}
+        if _split:
+            try:
+                if abs(D(_split.get("igst", 0)) - amount) > D("1.00"):
+                    return "tax_split igst must equal the IGST amount paid"
+                if any(abs(D(_split.get(h, 0))) > D("1.00") for h in ("cgst", "sgst", "cess")):
+                    return "import IGST payment split must be IGST-only (cgst/sgst/cess must be zero)"
+            except Exception:
+                return "tax_split must be numeric"
     elif purpose == "ISD_DISTRIBUTION":
         ref = str(data.get("document_ref") or "").strip()
         if not ref:
@@ -2305,8 +2395,8 @@ class Handler(BaseHTTPRequestHandler):
                             if _err:
                                 return self.send_json({"error": _err, "code": "RCM_EVIDENCE_INVALID"}, 422)
                         elif purpose:
-                            if ext not in (".pdf", ".png", ".jpg", ".jpeg") or not _signature_ok(filename, raw):
-                                return self.send_json({"error": "purpose-specific evidence must be a PDF/PNG/JPG document with matching signature", "code": "EVIDENCE_INVALID"}, 422)
+                            if ext not in (".pdf", ".png", ".jpg", ".jpeg") or not _validate_document_structure(filename, raw):
+                                return self.send_json({"error": "purpose-specific evidence must be a structurally valid PDF/PNG/JPG document", "code": "EVIDENCE_INVALID"}, 422)
                             _err = _validate_purpose_meta(c, jid, ikey, purpose, data)
                             if _err:
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
@@ -2412,8 +2502,8 @@ class Handler(BaseHTTPRequestHandler):
                             if _err:
                                 return self.send_json({"error": _err, "code": "RCM_EVIDENCE_INVALID"}, 422)
                         elif purpose:
-                            if ext not in (".pdf", ".png", ".jpg", ".jpeg") or not _signature_ok(filename, raw):
-                                return self.send_json({"error": "purpose-specific evidence must be a PDF/PNG/JPG document with matching signature", "code": "EVIDENCE_INVALID"}, 422)
+                            if ext not in (".pdf", ".png", ".jpg", ".jpeg") or not _validate_document_structure(filename, raw):
+                                return self.send_json({"error": "purpose-specific evidence must be a structurally valid PDF/PNG/JPG document", "code": "EVIDENCE_INVALID"}, 422)
                             _err = _validate_purpose_meta(c, jid, _ikey_exc, purpose, data)
                             if _err:
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
@@ -2634,13 +2724,22 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "approval snapshot missing/invalidated; re-approval required", "code": "APPROVAL_INVALIDATED"}, 409)
                     _invalid_ev = _invalid_verified_evidence(c, firm, jid)
                     if _invalid_ev:
-                        # fail closed: invalidate the approval, reopen review, audit - no filing recorded
+                        # R10 WS1: refresh financial results BEFORE committing the rejection so
+                        # no stale claim-ready summary remains visible - evidence-backed
+                        # resolutions reopen and eligibility amounts are recalculated now.
+                        try:
+                            _run_reconciliation(c, firm, jid, actor)
+                        except Exception as _rex:
+                            c.rollback()
+                            audit(c, firm, jid, actor, "filing_reconciliation_rerun_failed", str(_rex)[:200])
+                            c.commit()
+                            return self.send_json({"error": "reconciliation re-evaluation failed at filing", "detail": str(_rex)[:200]}, 500)
                         c.execute("UPDATE approvals SET invalidated_at=datetime('now') WHERE id=?", (approval["id"],))
                         try_transition(c, firm, jid, "awaiting_review", actor, "evidence_invalid_at_filing")
                         audit(c, firm, jid, actor, "approval_invalidated", f"evidence invalid at filing: {_invalid_ev}")
                         audit(c, firm, jid, actor, "filing_rejected_evidence_invalid", f"invalid={_invalid_ev}")
                         c.commit()
-                        return self.send_json({"error": "evidence supporting the approved package is missing/altered at filing time; approval invalidated",
+                        return self.send_json({"error": "evidence supporting the approved package is missing/altered at filing time; approval invalidated and reconciliation refreshed",
                                                "code": "EVIDENCE_INVALID_AT_FILING", "invalid_evidence": _invalid_ev}, 409)
                     current_hash = compute_package_hash(c, firm, dict(job))
                     if current_hash != approval["package_hash"]:

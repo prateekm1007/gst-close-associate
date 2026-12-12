@@ -60,7 +60,9 @@ jobs:
           grep -q "pilot_harness.py" README.md
           grep -q "GST_DB_PATH" README.md
           grep -q "template" README.md
-      - name: Run full test suite
+      - name: Run full test suite (warnings as errors)
+        env:
+          PYTHONWARNINGS: "error::ResourceWarning"
         run: python -m unittest discover -s tests -v
       - name: Pilot synthetic report freshness (excl. volatile durations)
         run: |
