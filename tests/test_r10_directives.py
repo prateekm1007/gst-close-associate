@@ -369,6 +369,17 @@ class TestR10DirectivesAPI(unittest.TestCase):
         d.update(extra)
         return d
 
+    def _preview_retry(self, body):
+        # Step-up TOTP counters are consumed durably; if a prior test in this
+        # class consumed the current window's +1 code, wait for the next window.
+        for _attempt in range(3):
+            code, data = self.ca.call("POST", "/api/admin/destructive-preview",
+                                      {**body, **self._stepup(CA[0], CA[1])})
+            if code != 403 or data.get("code") != "STEPUP_REQUIRED":
+                return code, data
+            _wait_next_window()
+        return code, data
+
     def _make_ca(self, uid, email, password, firm="firm-sharma"):
         c = server.conn()
         c.execute("INSERT INTO users(id,firm_id,email,name,role,password_hash,mfa_secret,mfa_enabled,mfa_last_counter)"
@@ -450,8 +461,7 @@ class TestR10DirectivesAPI(unittest.TestCase):
         code, data = self.ca.call("POST", "/api/admin/purge-closed", {"before_period": "2026-12"})
         self.assertEqual(code, 403); self.assertEqual(data.get("code") in ("STEPUP_REQUIRED", "CONFIRMATION_REQUIRED"), True)
         # preview with step-up: protected job excluded from scope, count reported
-        code, data = self.ca.call("POST", "/api/admin/destructive-preview",
-                                  {"action": "purge-closed", "before_period": "2026-12", **self._stepup(CA[0], CA[1])})
+        code, data = self._preview_retry({"action": "purge-closed", "before_period": "2026-12"})
         self.assertEqual(code, 200, data)
         self.assertIn("confirm_token", data)
         tok = data["confirm_token"]
@@ -463,8 +473,7 @@ class TestR10DirectivesAPI(unittest.TestCase):
         self.assertEqual(self._exists("SELECT COUNT(*) n FROM jobs WHERE id=?", (jid,)), 1)
         # invalid period bounds rejected (9999-12 is in the future)
         _wait_next_window()
-        code, _ = self.ca.call("POST", "/api/admin/destructive-preview",
-                               {"action": "purge-closed", "before_period": "9999-12", **self._stepup(CA[0], CA[1])})
+        code, _ = self._preview_retry({"action": "purge-closed", "before_period": "9999-12"})
         self.assertEqual(code, 422)
 
     def test_d_client_delete_soft_archives_when_statutory_records_remain(self):
@@ -474,8 +483,7 @@ class TestR10DirectivesAPI(unittest.TestCase):
         code, data = self.ca.call("DELETE", "/api/clients/cl-r10-del", {})
         self.assertEqual(code, 403)
         # preview then execute with step-up + token -> archived, records preserved
-        code, data = self.ca.call("POST", "/api/admin/destructive-preview",
-                                  {"action": "delete-client", "client_id": "cl-r10-del", **self._stepup(CA[0], CA[1])})
+        code, data = self._preview_retry({"action": "delete-client", "client_id": "cl-r10-del"})
         self.assertEqual(code, 200, data); tok = data["confirm_token"]
         _wait_next_window()
         code, data = self.ca.call("DELETE", "/api/clients/cl-r10-del",
