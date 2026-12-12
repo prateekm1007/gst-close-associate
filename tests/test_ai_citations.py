@@ -26,10 +26,16 @@ class TestCitations(unittest.TestCase):
         self.assertFalse(out["accepted"])
         self.assertTrue(out["needs_human_review"])
 
-    def test_registered_and_internal_citations_accepted(self):
-        w = ai_worker.AIWorker(Fake({"explanation": "s.16 conditions", "citations": ["gst-act-s16", "evidence:books:Z-1"], "confidence": 0.9, "next_action": "follow up"}))
+    def test_registered_citation_accepted_internal_deferred_to_server(self):
+        # Worker level: only registered legal IDs + exact extractor IDs resolve.
+        # Internal evidence/exception refs are resolved server-side against the DB
+        # (server._validate_ai_citations) - prefix-only acceptance is gone everywhere.
+        w = ai_worker.AIWorker(Fake({"explanation": "s.16 conditions", "citations": ["gst-act-s16"], "confidence": 0.9, "next_action": "follow up"}))
         out = w.execute_tool("explain_exception", {"exception": EXC})
         self.assertTrue(out["accepted"])
+        w2 = ai_worker.AIWorker(Fake({"explanation": "internal only", "citations": ["evidence:books:Z-1"], "confidence": 0.9}))
+        out2 = w2.execute_tool("explain_exception", {"exception": EXC})
+        self.assertFalse(out2["accepted"])  # worker cannot DB-resolve internal refs -> fallback
 
     def test_future_effective_source_is_stale_rejected(self):
         ai_worker.SOURCE_REGISTRY.append({"id": "future-source", "title": "Future", "publisher": "x", "effective": "2999-01-01"})
