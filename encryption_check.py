@@ -16,6 +16,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--db-path", default=None, help="actual configured SQLite DB path (GST_DB_PATH) to verify, incl. WAL/SHM siblings")
+    ap.add_argument("--evidence-dir", default=None, help="evidence storage dir (GST_DATA_DIR/evidence) to verify")
+    ap.add_argument("--temp-dir", default=None, help="temp processing dir to verify (default: system temp)")
     ap.add_argument("--backup-dir", default=None)
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--encrypted-root", default=os.environ.get("GST_ENCRYPTED_ROOT", ""))
@@ -48,12 +50,23 @@ def main():
         except Exception as e:
             failures.append(f"key file unreadable: {e}")
     if args.db_path:
-        # R4: verify the ACTUAL configured DB path (and its WAL/SHM siblings),
-        # not just a nominal data directory.
-        if root and not under(args.db_path, root):
-            failures.append(f"configured DB path {args.db_path} is NOT under encrypted root {root}")
-        if args.key_file and under(args.key_file, os.path.dirname(os.path.abspath(args.db_path))):
+        # R5: verify the ACTUAL configured DB path and each sibling file
+        # (DB, WAL, SHM) individually - never infer siblings from the directory.
+        db_resolved = os.path.realpath(args.db_path)
+        for suffix in ("", "-wal", "-shm"):
+            if root and not under(db_resolved + suffix, root):
+                failures.append(f"configured DB path {db_resolved + suffix} is NOT under encrypted root {root}")
+        if args.key_file and under(args.key_file, os.path.dirname(db_resolved)):
             failures.append("KEY FILE IS BESIDE THE DATABASE - keys must never live beside the data")
+    if args.evidence_dir:
+        if root and not under(args.evidence_dir, root):
+            failures.append(f"evidence dir {args.evidence_dir} is NOT under encrypted root {root}")
+        if args.key_file and under(args.key_file, args.evidence_dir):
+            failures.append("KEY FILE IS INSIDE THE EVIDENCE DIRECTORY")
+    import tempfile as _tf
+    temp_dir = args.temp_dir or _tf.gettempdir()
+    if root and not under(temp_dir, root):
+        failures.append(f"temp dir {temp_dir} is NOT under encrypted root {root} (temp snapshots/backups must not land on unencrypted storage)")
     if args.backup_dir and os.path.isdir(args.backup_dir):
         for name in os.listdir(args.backup_dir):
             if name.endswith(".db") and not name.endswith(".db.enc"):

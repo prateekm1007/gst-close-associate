@@ -82,6 +82,8 @@ def run_synthetic(out_path=None, workdir=None):
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     ca = MiniClient(port); ca.login("ca@sharmaca.in", "SharmaCA@123")
+    ca2 = MiniClient(port); ca2.login("ca2@sharmaca.in", "SharmaCA2@123")
+    staff = MiniClient(port); staff.login("staff@sharmaca.in", "Staff@12345")
     scenarios = []
     totals = {"tp": 0, "fp": 0, "fn": 0, "interventions": 0, "minutes": 0,
               "ext_correct": 0, "ext_total": 0, "completed": 0, "failures": 0, "recoveries": 0, "seconds": 0.0}
@@ -91,6 +93,11 @@ def run_synthetic(out_path=None, workdir=None):
                              {"name": name, "gstin": server.legal_gstin(gstin_base), "state_code": state,
                               "contact_email": "pilot@example.in", "is_qrmp": "Y" if qrmp else "N"})
         assert code == 201, data
+        # assign harness staff to the pilot client (client-level access is enforced)
+        _c = server.conn()
+        _sid = _c.execute("SELECT id FROM users WHERE email='staff@sharmaca.in'").fetchone()["id"]
+        _c.execute("INSERT OR IGNORE INTO user_clients VALUES(?,?)", (_sid, data["client_id"]))
+        _c.commit(); _c.close()
         return data["client_id"], f"job-{data['client_id']}-{server.current_period()}"
 
     def upload(job, kind, fname, text):
@@ -106,8 +113,13 @@ def run_synthetic(out_path=None, workdir=None):
         tp = len(predicted_all & expected_excs); fp = len(predicted_all - expected_excs); fn = len(expected_excs - predicted_all)
         seconds = time.monotonic() - t0
         bd = d.get("interventions_breakdown") or {}
+        by_kind = bd.get("measured_by_kind_seconds") or {}
         row = {"scenario": name, "seconds": round(seconds, 2),
                "human_interventions": bd.get("human_interventions_total", d["human_interventions"]),
+               "measured_staff_active_seconds": by_kind.get("staff_work", 0),
+               "measured_ca_review_seconds": by_kind.get("ca_review", 0),
+               "client_wait_seconds": bd.get("client_wait_seconds", 0),
+               "audit_gap_proxy_minutes": bd.get("reviewer_minutes_measured", 0),
                "reviewer_minutes": bd.get("reviewer_minutes_measured", 0), "status": d["status"],
                "exceptions_expected": sorted(list(x) for x in expected_excs),
                "exceptions_predicted": sorted(list(x) for x in predicted_all),
@@ -122,24 +134,31 @@ def run_synthetic(out_path=None, workdir=None):
         return d
 
     def resolve_all(job):
+        staff.call("POST", f"/api/jobs/{job}/timing", {"kind": "staff_work", "event": "start"})
         _, d = ca.call("GET", f"/api/jobs/{job}")
         for e in d["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):
-                code, up = ca.call("POST", f"/api/jobs/{job}/exceptions/{e['id']}/upload-evidence",
-                                   {"filename": "evidence.txt", "content_type": "text/plain",
-                                    "content_base64": base64.b64encode(b"pilot synthetic evidence").decode()})
+                # four-eyes: staff uploads, second CA verifies (different user; CA-owned OK)
+                code, up = staff.call("POST", f"/api/jobs/{job}/exceptions/{e['id']}/upload-evidence",
+                                      {"filename": "evidence.txt", "content_type": "text/plain",
+                                       "content_base64": base64.b64encode(b"pilot synthetic evidence").decode()})
                 assert code == 201, up
-                code, vf = ca.call("POST", f"/api/jobs/{job}/exceptions/{e['id']}/verify-evidence",
-                                   {"evidence_id": up["evidence_id"]})
+                code, vf = ca2.call("POST", f"/api/jobs/{job}/exceptions/{e['id']}/verify-evidence",
+                                    {"evidence_id": up["evidence_id"]})
                 assert code == 200, vf
-                ca.call("POST", f"/api/jobs/{job}/resolve-exception/{e['id']}",
-                        {"note": "pilot synthetic verification", "evidence_id": up["evidence_id"]})
+                resolver = ca if e["owner"] == "ca" else staff
+                code, rr = resolver.call("POST", f"/api/jobs/{job}/resolve-exception/{e['id']}",
+                                         {"note": "pilot synthetic verification", "evidence_id": up["evidence_id"]})
+                assert code == 200, rr
+        staff.call("POST", f"/api/jobs/{job}/timing", {"kind": "staff_work", "event": "stop"})
 
     def approve_and_close(job, ack):
+        ca.call("POST", f"/api/jobs/{job}/timing", {"kind": "ca_review", "event": "start"})
         code, data = ca.call("POST", f"/api/jobs/{job}/approve", {"note": "pilot synthetic review"})
         assert code == 200, data
         code, data = ca.call("POST", f"/api/jobs/{job}/record-filing", {"acknowledgement": ack})
         assert code == 200, data
+        ca.call("POST", f"/api/jobs/{job}/timing", {"kind": "ca_review", "event": "stop"})
         ca.call("POST", f"/api/jobs/{job}/close", {})
 
     try:
@@ -187,8 +206,11 @@ def run_synthetic(out_path=None, workdir=None):
         upload(prior_job, "books", "oct_books.csv", px_csv)
         upload(job3, "books", "golden_books.csv", _read("golden_books.csv"))
         upload(job3, "gstr2b", "golden_gstr2b.csv", _read("golden_gstr2b.csv"))
+        # R5 semantics: PX-1 prior job was books-only (never approved/filed) -> CROSS_PERIOD_BOOK_REPEAT,
+        # not a claimed duplicate; import/ISD without verified evidence docs raise *_UNVERIFIED.
         expected3 = {("IMS_PENDING", "INV-A2"), ("ITC_UNAVAILABLE", "INV-A3"), ("RCM_ITC_CONDITIONAL", "RCM-1"),
-                     ("DUPLICATE_CROSS_PERIOD", "PX-1"), ("MISSING_IN_2B", "PX-1"),
+                     ("CROSS_PERIOD_BOOK_REPEAT", "PX-1"), ("MISSING_IN_2B", "PX-1"),
+                     ("IMPORT_EVIDENCE_UNVERIFIED", "INV-IMP"), ("ISD_EVIDENCE_UNVERIFIED", "ISD-1"),
                      ("TAX_HEAD_MISMATCH", "POS-1"), ("PER_HEAD_MISMATCH", "POS-1"),
                      ("TAX_HEAD_MISMATCH", "INV-R2"), ("PER_HEAD_MISMATCH", "INV-R2"),
                      ("RECIPIENT_MISMATCH", "REC-1"), ("ITC_REVERSAL", "INV-REV"), ("IMS_REJECTED", "INV-IMSR")}

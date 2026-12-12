@@ -43,7 +43,7 @@ class TestWorkflow(unittest.TestCase):
         target = next(e for e in excs if e["invoice_no"] == "MH-900")
         code, data = self.staff.call("POST", f"/api/jobs/{JOB}/resolve-exception/{target['id']}", {"note": "ok"})
         self.assertEqual(code, 422); self.assertEqual(data.get("code"), "EVIDENCE_REQUIRED")
-        evidence_id = upload_verified_evidence(self.staff, JOB, target["id"])
+        evidence_id = upload_verified_evidence(self.staff, JOB, target["id"], verifier=self.ca)
         code, _ = self.staff.call("POST", f"/api/jobs/{JOB}/resolve-exception/{target['id']}",
                                   {"note": "supplier confirmed filing", "evidence_id": evidence_id})
         self.assertEqual(code, 200)
@@ -80,7 +80,9 @@ class TestWorkflow(unittest.TestCase):
         _, excs = self._open_exceptions()
         for e in excs:
             resolver = self.ca if e["owner"] == "ca" else self.staff
-            evidence_id = upload_verified_evidence(resolver, JOB, e["id"])
+            # verifier is always the CA: different user than staff uploader (four-eyes),
+            # and CA-owned exceptions require CA verification anyway.
+            evidence_id = upload_verified_evidence(resolver, JOB, e["id"], verifier=self.ca)
             code, _ = resolver.call("POST", f"/api/jobs/{JOB}/resolve-exception/{e['id']}",
                                     {"note": "verified", "evidence_id": evidence_id})
             self.assertEqual(code, 200)

@@ -52,8 +52,10 @@ class TestEvidence(unittest.TestCase):
         code, data2 = self.staff.call("POST", f"/api/jobs/{ACME}/resolve-exception/{e['id']}",
                                       {"note": "x", "evidence_id": doc_id})
         self.assertEqual(code, 422); self.assertEqual(data2.get("code"), "EVIDENCE_UNVERIFIED")
-        # verify then resolve
+        # same-user verification of a four-eyes type (MISSING_IN_2B) is rejected; CA verifies instead
         code, _ = self.staff.call("POST", f"/api/jobs/{ACME}/exceptions/{e['id']}/verify-evidence", {"evidence_id": doc_id})
+        self.assertEqual(code, 403)
+        code, _ = self.ca.call("POST", f"/api/jobs/{ACME}/exceptions/{e['id']}/verify-evidence", {"evidence_id": doc_id})
         self.assertEqual(code, 200)
         # retrieval: bytes + integrity header
         import urllib.request

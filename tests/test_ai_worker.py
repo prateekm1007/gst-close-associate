@@ -27,7 +27,7 @@ class TestAIWorkerUnit(unittest.TestCase):
     def test_low_confidence_and_missing_citations_fallback(self):
         exc = {"type": "MISSING_IN_2B", "invoice_no": "Z-1", "explanation": "not in 2B",
                "recommended_action": "follow up", "evidence": "books:Z-1"}
-        w = ai_worker.AIWorker(FakeProvider({"explanation": "maybe something", "citations": ["x"], "confidence": 0.3, "next_action": "wait"}))
+        w = ai_worker.AIWorker(FakeProvider({"explanation": "maybe something", "citations": ["gst-act-s16"], "confidence": 0.3, "next_action": "wait"}))
         out = w.execute_tool("explain_exception", {"exception": exc})
         self.assertTrue(out["accepted"]); self.assertTrue(out["needs_human_review"])
         w2 = ai_worker.AIWorker(FakeProvider({"explanation": "no citations here", "citations": [], "confidence": 0.99}))

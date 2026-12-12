@@ -103,5 +103,33 @@ class TestEngineR3(unittest.TestCase):
         _, _, s2 = e.reconcile([b2], [p2], "27")
         self.assertEqual(s2["itc_eligible_recommended"], "1800.00")
 
+    def test_verified_evidence_never_overrides_common_blockers(self):
+        # import with verified evidence but ALSO a blocked-credit flag: evidence-verified layer
+        # counts it, claim-ready must be 0 (common blocker wins)
+        imp = row("IMP-V", igst="1800", cgst="0", sgst="0", import_flag="Y", supplier_gstin="",
+                  boe_no="BOE-1", import_igst_ref="CH-1", blocked_credit_flag="Y",
+                  blocked_category="17(5)(b)", blocked_source="ca", blocked_rule_version="GST-RULES-2026.1", blocked_reviewer="ca@x.in")
+        key = e.match_key(imp)
+        _, _, s = e.reconcile([imp], [], "27", verified_evidence_keys={key})
+        self.assertEqual(s["evidence_verified_amount"], "1800.00")
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        self.assertEqual(s["itc_at_risk"], "1800.00")
+        # clean verified import -> claim-ready
+        imp2 = row("IMP-V", igst="1800", cgst="0", sgst="0", import_flag="Y", supplier_gstin="",
+                   boe_no="BOE-1", import_igst_ref="CH-1")
+        _, _, s2 = e.reconcile([imp2], [], "27", verified_evidence_keys={key})
+        self.assertEqual(s2["claim_ready_amount"], "1800.00")
+        self.assertEqual(s2["itc_at_risk"], "0.00")
+        # duplicate normal invoice with verified evidence key passed: blocker still wins
+        b = row("DUP-V")
+        p = row("DUP-V", ims_applicable="N", itc_category_applicable="N")
+        _, _, s3 = e.reconcile([b, dict(b)], [p], "27", verified_evidence_keys={e.match_key(b)})
+        # first occurrence clean+matched = 1800 claim-ready; duplicate occurrence = 0
+        self.assertEqual(s3["claim_ready_amount"], "1800.00")
+        dup_rows = [r for r in e.reconcile([b, dict(b)], [p], "27")[0] if r["source"] == "books"]
+        self.assertIn("DUPLICATE_INVOICE", dup_rows[1]["blockers"])
+        self.assertEqual(dup_rows[1]["eligibility"]["claim_ready_amount"], "0.00")
+
+
 if __name__ == "__main__":
     unittest.main()

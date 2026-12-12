@@ -33,6 +33,7 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gst_engine
+import gst_import
 import ai_worker
 from gst_engine import D, q, validate_gstin, gstin_checksum_digit
 
@@ -57,8 +58,8 @@ ENROLL_ONLY_ALLOWED = ("/api/auth/me", "/api/auth/logout", "/api/auth/change-pas
                        "/api/auth/mfa/enroll", "/api/auth/mfa/confirm")
 HARD_BLOCKERS = {"INVALID_GSTIN", "INVALID_RECIPIENT_GSTIN", "RECIPIENT_MISMATCH",
                  "DUPLICATE_INVOICE", "DUPLICATE_CROSS_PERIOD", "IMS_REJECTED"}
-DEMO_PASSWORDS = {"ca@sharmaca.in": "SharmaCA@123", "staff@sharmaca.in": "Staff@12345",
-                  "ca@patelassociates.in": "PatelCA@123"}
+DEMO_PASSWORDS = {"ca@sharmaca.in": "SharmaCA@123", "ca2@sharmaca.in": "SharmaCA2@123",
+                  "staff@sharmaca.in": "Staff@12345", "ca@patelassociates.in": "PatelCA@123"}
 
 # legal workflow transitions
 TRANSITIONS = {
@@ -114,6 +115,15 @@ PERMISSION_MATRIX = {
     "approve": {"ca"},
     "record_filing": {"ca"},
 }
+
+
+# R5 four-eyes (configurable, risk-based): designated high-risk evidence cannot be
+# self-verified; CA-only categories require a CA verifier regardless of uploader.
+FOUR_EYES_TYPES = {"DUPLICATE_INVOICE", "DUPLICATE_CROSS_PERIOD", "IMS_REJECTED",
+                   "BLOCKED_CREDIT_175", "BLOCKED_CREDIT_UNCLASSIFIED",
+                   "IMPORT_EVIDENCE_MISSING", "IMPORT_EVIDENCE_UNVERIFIED",
+                   "ISD_EVIDENCE_MISSING", "ISD_EVIDENCE_UNVERIFIED", "MISSING_IN_2B"}
+CA_ONLY_VERIFY_TYPES = {"BLOCKED_CREDIT_175", "BLOCKED_CREDIT_UNCLASSIFIED"}
 
 
 def check_permission(user, action, exc=None):
@@ -467,6 +477,7 @@ def seed_demo(c, demo_mode=False):
                   [("firm-sharma", "Sharma & Co. Chartered Accountants", "Growth", 75),
                    ("firm-patel", "Patel Associates", "Solo", 20)])
     users = [("u-sharma-ca", "firm-sharma", "ca@sharmaca.in", "R. Sharma, FCA (Reviewer)", "ca"),
+             ("u-sharma-ca2", "firm-sharma", "ca2@sharmaca.in", "Second CA (four-eyes verifier)", "ca"),
              ("u-sharma-staff", "firm-sharma", "staff@sharmaca.in", "Priya Nair (Staff)", "staff"),
              ("u-patel-ca", "firm-patel", "ca@patelassociates.in", "A. Patel, FCA (Reviewer)", "ca")]
     for uid, fid, email, name, role in users:
@@ -518,37 +529,8 @@ def _doc_version(c, firm_id, job_id, kind):
     return n + 1
 
 
-_KEY_ALIASES = {}
-for _canon, _aliases in {
-    "invoice_no": ("invoiceno", "invno", "invoicenumber", "docno", "documentnumber", "billno"),
-    "date": ("invoicedate", "invdate", "date"),
-    "supplier_gstin": ("suppliergstin", "gstin", "sellergstin", "suppliergstinno", "ctin"),
-    "supplier_name": ("suppliername", "sellername", "tradername", "counterpartyname", "ctinnm"),
-    "taxable": ("taxablevalue", "taxable", "assessablevalue", "taxableamt"),
-    "cgst": ("cgstamt", "cgstamount", "cgst"),
-    "sgst": ("sgstamt", "sgstamount", "sgst"),
-    "igst": ("igstamt", "igstamount", "igst"),
-    "cess": ("cessamt", "cessamount", "cess"),
-    "total": ("totalinvoicevalue", "invoicevalue", "total", "value"),
-    "gst_rate": ("taxrate", "gstrate", "rate"),
-    "doc_type": ("doctype", "documenttype", "noteType".lower()),
-    "ims_status": ("imsstatus", "imsaction"),
-    "itc_category": ("itccategory", "category", "elgibility"),
-    "place_of_supply": ("placeofsupply", "pos"),
-    "recipient_gstin": ("recipientgstin", "receiverpostcode".lower()),
-}.items():
-    for _a in _aliases:
-        _KEY_ALIASES[_a] = _canon
-
-
-def _normalize_row_keys(r):
-    out = {}
-    for k, v in (r or {}).items():
-        norm = re.sub(r"[^a-z0-9]", "", str(k).lower())
-        canon = _KEY_ALIASES.get(norm) or (norm if norm in INV_FIELDS else None)
-        if canon:
-            out[canon] = str(v).strip() if v is not None else ""
-    return out
+# R5: key normalisation lives in gst_import (versioned adapters); kept as shim for callers.
+_normalize_row_keys = gst_import.normalize_row_keys
 
 
 class PeriodMismatchError(ValueError):
@@ -581,7 +563,7 @@ def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content
     invalidate_approval(c, firm_id, job_id, actor, "financial records changed (re-upload)")
     version = _doc_version(c, firm_id, job_id, source)
     doc_id = str(uuid.uuid4())
-    extracted = {"rows": len(rows), "format": fmt, "source": source}
+    extracted = {"rows": len(rows), "format": fmt, "source": source, "parser_version": gst_import.PARSER_VERSION}
     if meta:
         extracted.update({k: v for k, v in meta.items() if v not in (None, "")})
     c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,created_at)"
@@ -606,113 +588,23 @@ def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None):
 
 
 def _ingest_json(c, firm_id, job_id, source, text, filename, actor):
-    """Authorised GST portal JSON downloads (GSTR-2B/1-style nested sections)
-    plus flat row lists. Section lists are flattened with provenance meta."""
+    """Portal JSON via versioned adapter (R5 WS4): parse fully, then ingest."""
     try:
-        data = json.loads(text)
-    except Exception as e:
-        raise ValueError(f"invalid JSON: {e}")
-    rows, meta = [], {}
-    if isinstance(data, dict):
-        for k in ("generationDate", "generatedAt", "downloadDate", "period", "retPeriod", "fp"):
-            if data.get(k):
-                meta[k] = str(data[k])
-    def walk(node, depth=0):
-        if depth > 4:
-            return
-        if isinstance(node, list):
-            dicts = [x for x in node if isinstance(x, dict)]
-            if dicts and any(_normalize_row_keys(d).get("invoice_no") for d in dicts[:3]):
-                for d in dicts:
-                    rows.append(_normalize_row_keys(d))
-            return
-        if isinstance(node, dict):
-            for v in node.values():
-                walk(v, depth + 1)
-    walk(data)
-    rows = [r for r in rows if r.get("invoice_no")]
-    if not rows:
-        raise ValueError("no invoice rows found in JSON document")
-    if not meta.get("declared_period"):
-        for k in ("retPeriod", "period", "fp"):
-            if meta.get(k):
-                meta["declared_period"] = meta[k]
-                break
+        rows, meta = gst_import.JsonPortalAdapter().parse(text)
+    except gst_import.QuarantineError as e:
+        raise ValueError(str(e))
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "json", sha256_hex(text), meta)
 
 
 def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None):
-    """Minimal stdlib XLSX reader (shared strings + first sheet). Legacy .xls
-    binary format is intentionally unsupported - ask for .xlsx/CSV/JSON."""
-    import zipfile
-    import xml.etree.ElementTree as ET
+    """XLSX via hardened versioned adapter (R5 WS4)."""
     try:
-        zf = zipfile.ZipFile(io.BytesIO(raw))
-    except Exception:
-        raise ValueError("file is not a valid .xlsx (zip) workbook")
-    # R4 Excel hardening: entry count, compressed/uncompressed size, expansion ratio
-    infos = zf.infolist()
-    if len(infos) > 200:
-        raise ValueError("workbook has too many zip entries")
-    total_uncompressed = 0
-    for info in infos:
-        if info.file_size > 10_000_000:
-            raise ValueError("zip entry exceeds uncompressed size limit")
-        total_uncompressed += info.file_size
-        if info.compress_size > 0 and info.file_size > 1_000_000 and info.file_size / max(info.compress_size, 1) > 100:
-            raise ValueError("zip entry expansion ratio too high (possible zip bomb)")
-    if total_uncompressed > 20_000_000:
-        raise ValueError("workbook uncompressed size exceeds limit")
-    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    shared = []
-    if "xl/sharedStrings.xml" in zf.namelist():
-        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-        for si in root.iter(f"{ns}si"):
-            shared.append("".join(t.text or "" for t in si.iter(f"{ns}t")))
-    sheet_name = next((n for n in zf.namelist() if n.startswith("xl/worksheets/sheet")), None)
-    if not sheet_name:
-        raise ValueError("no worksheet found in workbook")
-    root = ET.fromstring(zf.read(sheet_name))
-    grid = []
-    for row_el in root.iter(f"{ns}row"):
-        cells = []
-        for c_el in row_el.iter(f"{ns}c"):
-            t = c_el.get("t")
-            v_el = c_el.find(f"{ns}v")
-            is_el = c_el.find(f"{ns}is")
-            if t == "s" and v_el is not None:
-                cells.append(shared[int(v_el.text)] if v_el.text is not None and int(v_el.text) < len(shared) else "")
-            elif is_el is not None:
-                cells.append("".join(x.text or "" for x in is_el.iter(f"{ns}t")))
-            elif v_el is not None:
-                cells.append(v_el.text or "")
-            else:
-                cells.append("")
-        grid.append(cells)
-    if not grid:
-        raise ValueError("worksheet is empty")
-    if len(grid) > 5000:
-        raise ValueError("worksheet exceeds row limit (5000)")
-    if any(len(r) > 64 for r in grid):
-        raise ValueError("worksheet exceeds column limit (64)")
-    if len(shared) > 100000:
-        raise ValueError("shared string table too large")
-    # map header labels through the alias table
-    canon_headers = []
-    for h in grid[0]:
-        norm = re.sub(r"[^a-z0-9]", "", str(h).lower())
-        canon_headers.append(_KEY_ALIASES.get(norm) or (norm if norm in INV_FIELDS else None))
-    if "invoice_no" not in canon_headers:
-        raise ValueError("Excel header row must include an invoice number column")
-    rows = []
-    for cells in grid[1:]:
-        r = {}
-        for i, canon in enumerate(canon_headers):
-            if canon and i < len(cells):
-                r[canon] = str(cells[i]).strip()
-        if r.get("invoice_no"):
-            rows.append(r)
-    return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "excel", sha256_hex(raw), meta)
+        rows, ameta = gst_import.ExcelAdapter().parse(raw)
+    except gst_import.QuarantineError as e:
+        raise ValueError(str(e))
+    merged = dict(meta or {})
+    merged.update({k: v for k, v in ameta.items() if k not in merged})
+    return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "excel", sha256_hex(raw), merged)
 
 
 def fingerprint(exc):
@@ -740,6 +632,8 @@ def build_package_core(c, firm_id, job):
         "results": [(r["source"], r["status"], r["invoice_no"], r["supplier_gstin"], r["taxable"], r["tax"]) for r in detail["results"]],
         "exceptions": [(e["fingerprint"], e["status"]) for e in detail["exceptions"]],
         "documents": [(d["filename"], d["kind"], d.get("version_no")) for d in detail["documents"]],
+        "evidence_documents": [(d["id"], d["sha256"], bool(d["verified_at"])) for d in
+                               c.execute("SELECT id,sha256,verified_at FROM evidence_documents WHERE job_id=? ORDER BY id", (job["id"],))],
         "data_hash": job.get("data_hash"),
     }
 
@@ -1092,6 +986,7 @@ def _audit_metrics(c, firm_id, job_id=None, user=None):
     if job_id:
         tsql += " AND job_id=?"; targs.append(job_id)
     active_seconds = 0
+    by_kind = {"staff_work": 0.0, "ca_review": 0.0, "client_wait": 0.0}
     open_starts = {}
     for t in c.execute(tsql + " ORDER BY created_at, id", targs):
         key = (t["actor"], t["kind"], t["job_id"])
@@ -1103,7 +998,9 @@ def _audit_metrics(c, firm_id, job_id=None, user=None):
             open_starts.setdefault(key, []).append(dt)
         elif t["event"] == "stop" and open_starts.get(key):
             started = open_starts[key].pop(0)
-            active_seconds += max(0.0, (dt - started).total_seconds())
+            delta = max(0.0, (dt - started).total_seconds())
+            active_seconds += delta
+            by_kind[t["kind"]] = by_kind.get(t["kind"], 0.0) + delta
     client_wait = 0.0
     waiting_since = {}
     for r in rows:
@@ -1127,6 +1024,7 @@ def _audit_metrics(c, firm_id, job_id=None, user=None):
             "human_interventions_total": breakdown["staff"] + breakdown["ca"] + breakdown["other_human"],
             "reviewer_minutes_measured": round(measured_seconds / 60.0, 1),
             "measured_active_seconds": round(active_seconds, 1),
+            "measured_by_kind_seconds": {k: round(v, 1) for k, v in by_kind.items()},
             "client_wait_seconds": round(client_wait, 1),
             "estimated_time_saved": None}  # explicitly not claimed (no baseline study)
 
@@ -1310,6 +1208,7 @@ class Handler(BaseHTTPRequestHandler):
                     "reviewer_minutes_total": _am["reviewer_minutes_measured"],
                     "reviewer_minutes_measured": _am["reviewer_minutes_measured"],
                     "measured_active_seconds": _am["measured_active_seconds"],
+                    "measured_by_kind_seconds": _am["measured_by_kind_seconds"],
                     "client_wait_seconds": _am["client_wait_seconds"],
                     "estimated_time_saved": None,
                     "reviewer_minutes_estimated_counter": jobs["mins"],
@@ -1905,6 +1804,7 @@ class Handler(BaseHTTPRequestHandler):
                         if not raw:
                             return self.send_json({"error": "empty evidence"}, 422)
                         doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor)
+                        invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
                         c.commit()
                         return self.send_json({"evidence_id": doc["id"], "sha256": doc["sha256"], "version": doc["version"]}, 201)
                     if sub == "verify-evidence":
@@ -1916,6 +1816,14 @@ class Handler(BaseHTTPRequestHandler):
                                         (data.get("evidence_id"), eid, firm)).fetchone()
                         if not doc:
                             return self.send_json({"error": "evidence document not found for this exception"}, 404)
+                        # R5 four-eyes: uploader != verifier for designated high-risk types;
+                        # CA-only categories require a CA verifier. Integrity ≠ substantive approval.
+                        if ex["type"] in FOUR_EYES_TYPES and doc["uploaded_by"] == actor:
+                            audit(c, firm, jid, actor, "evidence_verify_rejected_same_user", f"exception={eid} type={ex['type']}")
+                            c.commit()
+                            return self.send_json({"error": "four-eyes: the uploader cannot verify high-risk evidence", "code": "SAME_USER_VERIFICATION"}, 403)
+                        if ex["type"] in CA_ONLY_VERIFY_TYPES and user["role"] != "ca":
+                            return self.send_json({"error": "this evidence category requires CA verification", "code": "PERMISSION_DENIED"}, 403)
                         # integrity re-check at verification time
                         path = os.path.join(DATA_DIR, doc["storage_path"])
                         try:
@@ -1927,6 +1835,7 @@ class Handler(BaseHTTPRequestHandler):
                             c.commit()
                             return self.send_json({"error": "evidence integrity check failed (hash mismatch)", "code": "EVIDENCE_INTEGRITY_FAILED"}, 422)
                         c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now') WHERE id=?", (actor, doc["id"]))
+                        invalidate_approval(c, firm, jid, actor, "evidence verified after approval")
                         audit(c, firm, jid, actor, "evidence_verified", f"doc={doc['id']} sha256={doc['sha256'][:16]}")
                         c.commit()
                         return self.send_json({"verified": True, "evidence_id": doc["id"]})

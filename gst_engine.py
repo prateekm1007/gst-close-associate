@@ -349,6 +349,19 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
 
     results, exceptions = [], []
     seen = {}
+    layer_totals = {"potential": Decimal("0"), "evidence_verified": Decimal("0"), "claim_ready": Decimal("0")}
+
+    def _eligibility_decision(exc_start, key, channel, potential, verified):
+        """Unified eligibility gate (R5 WS1): one deterministic decision for every
+        channel. Verified evidence NEVER overrides a financial blocker: claim-ready
+        requires the verified amount AND an empty blocker set."""
+        blockers = sorted({x["type"] for x in exceptions[exc_start:] if x.get("severity") != "info"})
+        if key in dup_portal_keys and "DUPLICATE_PORTAL_RECORD" not in blockers:
+            blockers = sorted(blockers + ["DUPLICATE_PORTAL_RECORD"])
+        ready = verified if not blockers else Decimal("0")
+        return ({"channel": channel, "blockers": blockers,
+                 "potential_amount": str(q(potential)), "evidence_verified_amount": str(q(verified)),
+                 "claim_ready_amount": str(q(ready)), "rule_version": RULE_SET_VERSION}, ready)
 
     def exc(kind, severity, row, explanation, action, owner, blocks, evidence, doc_type=None):
         exceptions.append({
@@ -415,8 +428,15 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                             "invoice_no": b.get("invoice_no", ""), "supplier_gstin": b.get("supplier_gstin", ""),
                             "supplier_name": b.get("supplier_name", ""), "doc_type": doc,
                             "taxable": str(q(s_taxable)), "tax": "0.00", "total": str(total_b),
+                            "blockers": [],
+                            "eligibility": {"channel": doc, "blockers": [],
+                                            "potential_amount": "0.00", "evidence_verified_amount": "0.00",
+                                            "claim_ready_amount": "0.00", "rule_version": RULE_SET_VERSION},
                             "evidence": f"superseded by amendment referencing {b.get('invoice_no')}"})
             continue
+        exc_start = len(exceptions)
+        row_potential = Decimal("0")
+        row_verified = Decimal("0")
 
         seen[key] = seen.get(key, 0) + 1
         verrors = validate_row(b, buyer_state, recipient_gstin)
@@ -505,10 +525,18 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                     status = code
 
         # separate channels: imports (BoE) and ISD are never expected in GSTR-2B supplier invoices
+        if truthy(b.get("blocked_credit_flag")) and (truthy(b.get("import_flag")) or truthy(b.get("isd_flag"))):
+            _classified = all((b.get(f) or "").strip() for f in ("blocked_category", "blocked_source", "blocked_rule_version", "blocked_reviewer"))
+            exc("BLOCKED_CREDIT_175" if _classified else "BLOCKED_CREDIT_UNCLASSIFIED", "high", b,
+                f"Invoice {b.get('invoice_no')} carries a blocked-credit flag (classified={_classified}); excluded from claim-ready regardless of channel evidence.",
+                "CA to confirm blocked-credit treatment with evidence.", "ca", True,
+                f"books:{b.get('invoice_no')} blocked_credit_flag=Y channel={'import' if truthy(b.get('import_flag')) else 'isd'}")
+            buckets["blocked_credits"] += abs(s_tax)
         if truthy(b.get("import_flag")):
             if status in ("MATCHED", "MATCHED_CN", "MATCHED_DN"):
                 status = "IMPORT_ITC"
             buckets["import_itc"] += s_tax
+            _imp_verified = Decimal("0")
             if not (b.get("boe_no") or "").strip() or not (b.get("import_igst_ref") or "").strip():
                 exc("IMPORT_EVIDENCE_MISSING", "high", b,
                     f"Import {b.get('invoice_no')}: bill-of-entry number and IGST payment reference are required evidence.",
@@ -525,19 +553,24 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 if status == "IMPORT_ITC":
                     status = "IMPORT_UNVERIFIED"
             else:
-                buckets["import_verified"] += s_tax
+                _imp_verified = s_tax  # evidence-verified layer (claim-ready still gated on common blockers)
+            buckets["import_verified"] += _imp_verified
             exc("IMPORT_ITC_CHANNEL", "info", b,
                 f"Import invoice {b.get('invoice_no')}: IGST via bill of entry (tax Rs {s_tax}), claimed outside GSTR-2B matching.",
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
                 f"books:{b.get('invoice_no')} import")
+            _dec, _ready = _eligibility_decision(exc_start, key, "import", s_tax, _imp_verified)
+            layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _imp_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
                             "doc_type": doc, "taxable": str(q(s_taxable)), "tax": str(s_tax), "total": str(total_b),
+                            "blockers": _dec["blockers"], "eligibility": _dec,
                             "evidence": f"books:{b.get('invoice_no')}"})
             continue
         if truthy(b.get("isd_flag")):
             if status.startswith("MATCHED"):
                 status = "ISD_ITC"
+            _isd_verified = Decimal("0")
             if not (b.get("isd_document_ref") or "").strip():
                 exc("ISD_EVIDENCE_MISSING", "high", b,
                     f"ISD invoice {b.get('invoice_no')}: ISD document reference is required evidence.",
@@ -553,11 +586,15 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 if status == "ISD_ITC":
                     status = "ISD_UNVERIFIED"
             else:
-                buckets["isd_verified"] += s_tax
+                _isd_verified = s_tax
+            buckets["isd_verified"] += _isd_verified
             buckets["isd_itc"] += s_tax
+            _dec, _ready = _eligibility_decision(exc_start, key, "isd", s_tax, _isd_verified)
+            layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _isd_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
                             "doc_type": doc, "taxable": str(q(s_taxable)), "tax": str(s_tax), "total": str(total_b),
+                            "blockers": _dec["blockers"], "eligibility": _dec,
                             "evidence": f"books:{b.get('invoice_no')} isd"})
             continue
 
@@ -579,6 +616,9 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             total_p = q(abs(D(p.get("total"))) if p.get("total") not in (None, "")
                         else abs(D(p.get("taxable"))) + abs(tax_of(p)))
             taxable_same = abs(abs(D(b.get("taxable"))) - abs(D(p.get("taxable")))) <= tol
+            if (abs(total_b - total_p) <= tol and abs(abs(s_tax) - abs(p_tax)) <= tol
+                    and key not in invalid_portal_keys and key not in dup_portal_keys):
+                row_potential = s_tax  # matched gross = potential layer (gates may still block)
             if abs(total_b - total_p) > tol and status.startswith("MATCHED") and not (taxable_same and abs(abs(s_tax) - abs(p_tax)) > tol):
                 status = "AMOUNT_MISMATCH"
                 exc(status, "high", b,
@@ -678,7 +718,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 # must also be matched and free of material mismatches/invalidity.
                 _rcm_clean = status.startswith("MATCHED") and key not in invalid_portal_keys and key not in dup_portal_keys
                 if _rcm_clean and truthy(b.get("rcm_tax_paid")) and (b.get("rcm_payment_ref") or "").strip():
-                    buckets["eligible"] += s_tax
+                    buckets["eligible"] += s_tax; row_verified = s_tax
                 else:
                     _was_matched = status.startswith("MATCHED")
                     if _was_matched:
@@ -690,11 +730,17 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                         "Match the invoice, clear mismatches, and evidence RCM tax payment before claiming.", "client", True,
                         f"books:{b.get('invoice_no')} rcm_tax_paid={b.get('rcm_tax_paid','')} status={status}")
             elif not gate_applied and status.startswith("MATCHED"):
-                buckets["eligible"] += s_tax
+                buckets["eligible"] += s_tax; row_verified = s_tax
 
+        _dec, _ready = _eligibility_decision(exc_start, key, "rcm" if truthy(b.get("rcm_flag")) else "normal",
+                                             row_potential, row_verified)
+        layer_totals["potential"] += row_potential
+        layer_totals["evidence_verified"] += row_verified
+        layer_totals["claim_ready"] += _ready
         results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                         "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
                         "doc_type": doc, "taxable": str(q(s_taxable)), "tax": str(s_tax), "total": str(total_b),
+                        "blockers": _dec["blockers"], "eligibility": _dec,
                         "evidence": (f"books:{b.get('invoice_no')} vs gstr2b:{p.get('invoice_no') if p else 'absent'}"
                                      + (f" ims={ims_state(p)} itc_category={itc_category(p)}" if p else ""))})
 
@@ -715,6 +761,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     book_reported = sum(D(r["tax"]) for r in results if r["source"] == "books" and r["status"] != "AMENDED_SUPERSEDED")
     portal_reported = sum(signed_amounts(p)[1] for p in portal)
     eligible = buckets["eligible"]
+    claim_ready = layer_totals["claim_ready"]  # unified gate output (normal/rcm/import/isd)
     summary = {
         # layers 1-2: reported
         "book_reported_itc": str(q(book_reported)), "portal_reported_itc": str(q(portal_reported)),
@@ -725,10 +772,14 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         "matched_cn": sum(1 for r in results if r["status"] == "MATCHED_CN"),
         "matched_dn": sum(1 for r in results if r["status"] == "MATCHED_DN"),
         "exceptions": len(exceptions), "blocking": sum(1 for e in exceptions if e["blocks_filing"]),
-        # layer 4: rule-based potential eligibility (layer 5, ca_approved_itc, is set by server on approval)
-        "itc_eligible_recommended": str(q(eligible)),
+        # layer 4: unified eligibility gate (layer 5, ca_approved_itc, is set by server on approval)
+        "itc_eligible_recommended": str(q(claim_ready)),
+        "reported_amount": str(q(book_reported)),
+        "potential_amount": str(q(layer_totals["potential"])),
+        "evidence_verified_amount": str(q(layer_totals["evidence_verified"])),
+        "claim_ready_amount": str(q(claim_ready)),
         "potential_eligibility": {k: str(q(v)) for k, v in buckets.items()},
-        "itc_at_risk": str(q(book_reported - eligible - buckets["import_verified"] - buckets["isd_verified"])),
+        "itc_at_risk": str(q(book_reported - claim_ready)),
         "ca_approved_itc": None,
         "rule_set_version": RULE_SET_VERSION, "rule_set_effective": RULE_SET_EFFECTIVE,
         "eligibility_basis": "preliminary_rule_based_potential_NOT_legal_entitlement",

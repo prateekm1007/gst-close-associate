@@ -6,14 +6,17 @@ _MFA_SECRETS = {}
 _LOGIN_LOCK = threading.Lock()
 
 
-def upload_verified_evidence(client, job, exc_id, text=b"supplier confirmation evidence"):
+def upload_verified_evidence(client, job, exc_id, text=b"supplier confirmation evidence", verifier=None):
+    """Upload with `client`, verify with `verifier` (defaults to client).
+    R5 four-eyes: high-risk types require verifier != uploader - pass a second
+    logged-in client for those."""
     code, data = client.call("POST", f"/api/jobs/{job}/exceptions/{exc_id}/upload-evidence",
                              {"filename": "evidence.txt", "content_type": "text/plain",
                               "content_base64": base64.b64encode(text).decode()})
     assert code == 201, data
     evidence_id = data["evidence_id"]
-    code, data = client.call("POST", f"/api/jobs/{job}/exceptions/{exc_id}/verify-evidence",
-                             {"evidence_id": evidence_id})
+    code, data = (verifier or client).call("POST", f"/api/jobs/{job}/exceptions/{exc_id}/verify-evidence",
+                                           {"evidence_id": evidence_id})
     assert code == 200, data
     return evidence_id
 
@@ -133,8 +136,8 @@ class TestAPI(unittest.TestCase):
         _, detail = self.ca.call("GET", f"/api/jobs/{JOB}")
         for e in detail["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):
-                # CA resolves all (incl. CA-owned TAX_HEAD): upload+verify real evidence doc first
-                evidence_id = upload_verified_evidence(self.ca, JOB, e["id"])
+                # upload as staff, verify as CA (four-eyes separation), resolve as CA
+                evidence_id = upload_verified_evidence(self.staff, JOB, e["id"], verifier=self.ca)
                 code, _ = self.ca.call("POST", f"/api/jobs/{JOB}/resolve-exception/{e['id']}",
                                        {"note": "verified against evidence", "evidence_id": evidence_id})
                 self.assertEqual(code, 200)

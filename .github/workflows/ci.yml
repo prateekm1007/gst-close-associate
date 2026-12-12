@@ -33,12 +33,33 @@ jobs:
         run: |
           pip install pip-audit
           pip-audit -r requirements.txt
-      - name: Documentation consistency check
+      - name: Golden fixture integrity (SHA-256 manifest)
+        run: sha256sum -c sample_data/GOLDEN_SHA256.txt
+      - name: Database migration check (fresh + idempotent re-run)
         run: |
-          test -f R4_REPORT.md
+          export GST_DB_PATH="$RUNNER_TEMP/migration-check.db"
+          python - <<'PY'
+          import server
+          c = server.conn(); server.migrate(c); server.migrate(c)  # second run must be a no-op
+          print("migration ok")
+          PY
+      - name: Documentation consistency check (substantive)
+        run: |
+          test -f R5_REPORT.md
           test -f deploy/ENCRYPTION.md
+          test -f AGENTS.md
+          test -f ENGINEERING_CONSTITUTION.md
+          # README must describe the actual R5 behaviours, not aspirational ones
           grep -q -- "--demo-mode" README.md
           grep -q "GST_BOOTSTRAP_CA_EMAIL" README.md
+          grep -q "GSTR-2BQ" README.md
+          grep -q "22nd" README.md
+          grep -q "24th" README.md
+          grep -q "encryption_check.py" README.md
+          grep -q "audit_verify.py" README.md
+          grep -q "pilot_harness.py" README.md
+          grep -q "GST_DB_PATH" README.md
+          grep -q "template" README.md
       - name: Run full test suite
         run: python -m unittest discover -s tests -v
       - name: Verify no plaintext demo-password path in production code paths

@@ -52,18 +52,30 @@ def _snapshot_bytes(db_path):
             pass
 
 
+def resolved_db_path(explicit=None):
+    """One resolved configuration shared with the server (R5 WS2): explicit
+    --db, else GST_DB_PATH, else <repo>/gst.db - always absolute+symlink-resolved."""
+    p = explicit or os.environ.get("GST_DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "gst.db")
+    return os.path.realpath(p)
+
+
+def _is_production(args):
+    return bool(getattr(args, "production", False)) or os.environ.get("GST_ENV") == "production"
+
+
 def do_backup(args):
+    args.db = resolved_db_path(getattr(args, "db", None))
     _key_source = args.key_file or args.passphrase or os.environ.get("GST_BACKUP_PASSPHRASE")
+    if _is_production(args) and not _key_source:
+        raise SystemExit("PRODUCTION: plaintext backups are prohibited (however production was activated) - pass --key-file or --passphrase")
     if not _key_source and not getattr(args, "allow_plaintext", False):
         raise SystemExit("encrypted backup required: pass --key-file or --passphrase (plaintext only via explicit --allow-plaintext for local dev)")
-    if not _key_source and os.environ.get("GST_ENV") == "production":
-        raise SystemExit("PRODUCTION: plaintext backups are prohibited - pass --key-file or --passphrase (see deploy/ENCRYPTION.md)")
     data = _snapshot_bytes(args.db)
     os.makedirs(args.out, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     salt = os.urandom(16)
     key = _key(args, salt)
-    manifest = {"created_at": datetime.now().isoformat(), "source_db": os.path.abspath(args.db)}
+    manifest = {"created_at": datetime.now().isoformat(), "source_db": resolved_db_path(args.db)}
     if key:
         nonce = os.urandom(12)
         ct = _aesgcm()(key).encrypt(nonce, data, MAGIC)
@@ -106,7 +118,8 @@ def do_decrypt(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "gst.db"))
+    ap.add_argument("--db", default=None, help="database path (default: GST_DB_PATH env or <repo>/gst.db, resolved)")
+    ap.add_argument("--production", action="store_true", help="production mode: plaintext backups refused regardless of --allow-plaintext")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups"))
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--passphrase", default=None)

@@ -6,8 +6,12 @@
   "scenarios": [
     {
       "scenario": "clean_matched",
-      "seconds": 0.2,
-      "human_interventions": 9,
+      "seconds": 0.34,
+      "human_interventions": 10,
+      "measured_staff_active_seconds": 0.0,
+      "measured_ca_review_seconds": 0.0,
+      "client_wait_seconds": 0.0,
+      "audit_gap_proxy_minutes": 0.0,
       "reviewer_minutes": 0.0,
       "status": "closed",
       "exceptions_expected": [],
@@ -20,9 +24,13 @@
     },
     {
       "scenario": "sample_story",
-      "seconds": 0.81,
-      "human_interventions": 34,
-      "reviewer_minutes": 0.0,
+      "seconds": 0.98,
+      "human_interventions": 37,
+      "measured_staff_active_seconds": 1.0,
+      "measured_ca_review_seconds": 0.0,
+      "client_wait_seconds": 0.0,
+      "audit_gap_proxy_minutes": 0.1,
+      "reviewer_minutes": 0.1,
       "status": "closed",
       "exceptions_expected": [
         [
@@ -108,14 +116,22 @@
     },
     {
       "scenario": "golden_dataset",
-      "seconds": 1.06,
-      "human_interventions": 46,
-      "reviewer_minutes": 0.0,
+      "seconds": 1.39,
+      "human_interventions": 55,
+      "measured_staff_active_seconds": 1.0,
+      "measured_ca_review_seconds": 0.0,
+      "client_wait_seconds": 0.0,
+      "audit_gap_proxy_minutes": 0.1,
+      "reviewer_minutes": 0.1,
       "status": "closed",
       "exceptions_expected": [
         [
-          "DUPLICATE_CROSS_PERIOD",
+          "CROSS_PERIOD_BOOK_REPEAT",
           "PX-1"
+        ],
+        [
+          "IMPORT_EVIDENCE_UNVERIFIED",
+          "INV-IMP"
         ],
         [
           "IMS_PENDING",
@@ -124,6 +140,10 @@
         [
           "IMS_REJECTED",
           "INV-IMSR"
+        ],
+        [
+          "ISD_EVIDENCE_UNVERIFIED",
+          "ISD-1"
         ],
         [
           "ITC_REVERSAL",
@@ -164,8 +184,12 @@
       ],
       "exceptions_predicted": [
         [
-          "DUPLICATE_CROSS_PERIOD",
+          "CROSS_PERIOD_BOOK_REPEAT",
           "PX-1"
+        ],
+        [
+          "IMPORT_EVIDENCE_UNVERIFIED",
+          "INV-IMP"
         ],
         [
           "IMS_PENDING",
@@ -174,6 +198,10 @@
         [
           "IMS_REJECTED",
           "INV-IMSR"
+        ],
+        [
+          "ISD_EVIDENCE_UNVERIFIED",
+          "ISD-1"
         ],
         [
           "ITC_REVERSAL",
@@ -212,7 +240,7 @@
           "POS-1"
         ]
       ],
-      "tp": 12,
+      "tp": 14,
       "fp": 0,
       "fn": 0,
       "failures_injected": 0,
@@ -222,20 +250,20 @@
   "aggregate": {
     "exception_precision": 1.0,
     "exception_recall": 1.0,
-    "human_interventions_per_client_period": 29.666666666666668,
-    "avg_reviewer_minutes_per_client_period": 0.0,
+    "human_interventions_per_client_period": 34.0,
+    "avg_reviewer_minutes_per_client_period": 0.06666666666666667,
     "extraction_accuracy": 1.0,
     "workflow_completion_rate": 1.0,
     "failure_rate": 0.6666666666666666,
     "recovery_rate": 1.0,
-    "avg_seconds_per_workflow": 0.6926666666665066
+    "avg_seconds_per_workflow": 0.9063333333324408
   },
   "totals": {
-    "tp": 21,
+    "tp": 23,
     "fp": 0,
     "fn": 0,
-    "interventions": 89,
-    "minutes": 0.0,
+    "interventions": 102,
+    "minutes": 0.2,
     "completed": 3,
     "failures": 2,
     "recoveries": 2

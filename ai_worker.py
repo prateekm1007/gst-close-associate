@@ -61,17 +61,17 @@ def redact_pii(obj):
 
 RULE_LIBRARY = {
     "MISSING_IN_2B": ("ITC is available only when the invoice is reported by the supplier in GSTR-1 and reflected in GSTR-2B (Section 16(2) conditions).",
-                      ["GST Act s.16 - conditions for ITC (verify against bare Act)"]),
+                      ["gst-act-s16"]),
     "IMS_PENDING": ("Under the Invoice Management System the recipient must accept the invoice before ITC is available in GSTR-2B.",
-                    ["IMS framework - recipient acceptance precedes ITC availability (verify current portal behaviour)"]),
+                    ["ims-framework"]),
     "IMS_REJECTED": ("A recipient-rejected invoice in IMS does not support an ITC claim unless the action is revisited with evidence.",
-                     ["IMS framework - rejected invoices excluded from ITC (verify current portal behaviour)"]),
+                     ["ims-framework"]),
     "TAX_HEAD_MISMATCH": ("Tax head follows place of supply: intra-state supplies carry CGST+SGST, inter-state supplies carry IGST (Sections 7/10 IGST Act).",
-                          ["IGST Act s.7 place of supply; s.10 time/place rules (verify against bare Act)"]),
+                          ["igst-act-s7"]),
     "BLOCKED_CREDIT_175": ("Section 17(5) blocks ITC on specified supplies regardless of invoice matching.",
-                           ["GST Act s.17(5) blocked credits (verify against bare Act)"]),
+                           ["gst-act-s17-5"]),
     "DUPLICATE": ("The same invoice cannot support ITC twice; duplicates must be removed before claiming.",
-                  ["GST Act s.16 - no double claim on the same document"]),
+                  ["gst-act-s16"]),
 }
 
 
@@ -122,6 +122,20 @@ def _extract_json(content):
         return json.loads(m.group(0))
 
 
+def _citation_resolves(citation):
+    """R5 WS6: citations must resolve to a registered official source ID
+    (effective by today) or a verified internal reference. Fabricated,
+    unknown, stale/future or mismatched citations do not resolve."""
+    from datetime import date as _date
+    c = str(citation).strip()
+    for src in SOURCE_REGISTRY:
+        if c == src["id"]:
+            return src.get("effective", "0000-01-01") <= _date.today().isoformat()
+    if c.startswith(("evidence:", "evidence-doc:", "exception:", "deterministic-extractor:")):
+        return len(c.split(":", 1)[1].strip()) >= 3
+    return False
+
+
 def _validate_output(out):
     if not isinstance(out, dict):
         return False, "output not an object"
@@ -130,6 +144,8 @@ def _validate_output(out):
     citations = out.get("citations")
     if not isinstance(citations, list) or not citations or not all(str(c).strip() for c in citations):
         return False, "missing citations"
+    if not all(_citation_resolves(c) for c in citations):
+        return False, "unresolved/fabricated citation"
     try:
         conf = float(out.get("confidence"))
     except Exception:

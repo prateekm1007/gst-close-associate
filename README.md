@@ -43,8 +43,11 @@ Login (real password auth, server-side sessions — R1 Phase 4; the old header p
 | User | Password | Role | Firm / access |
 |---|---|---|---|
 | `ca@sharmaca.in` | `SharmaCA@123` | CA reviewer | Sharma & Co (all its clients) |
+| `ca2@sharmaca.in` | `SharmaCA2@123` | CA reviewer (four-eyes verifier) | Sharma & Co |
 | `staff@sharmaca.in` | `Staff@12345` | Staff | Sharma & Co, assigned Acme + Verde only |
 | `ca@patelassociates.in` | `PatelCA@123` | CA reviewer | Patel Associates (proves tenant isolation) |
+
+First CA login enrols MFA (enroll-only session until then). Demo accounts exist only with `--demo-mode`.
 
 **2-minute demo:** log in as CA → open *Acme Retail* (sample books + GSTR-2B pre-loaded;
 note the hard blockers) → **Request documents** → **Simulate client reply** (moves items to
@@ -52,12 +55,16 @@ note the hard blockers) → **Request documents** → **Simulate client reply** 
 reference → as CA, **Approve** (hash-bound snapshot) → **Record filing acknowledgement** →
 download the package. Uploading changed data afterwards invalidates the approval.
 
-Backups: `python backup.py` (consistent SQLite copy + SHA-256 manifest in `backups/`).
+Backups (encrypted by default; DB resolved from `GST_DB_PATH` env, same as server):
+`python backup.py --key-file <32-byte key OUTSIDE the data dir>` — plaintext only via explicit
+`--allow-plaintext` for local dev, and refused in production however activated
+(`--production` or `GST_ENV=production`). Restore: `python backup.py --decrypt <file>.enc --out <path> --key-file <key>`.
+Encryption gate: `python encryption_check.py --data-dir <dir> --db-path $GST_DB_PATH --evidence-dir <dir> --temp-dir <dir> --encrypted-root <attested-volume> --key-file <key>`.
 
 ## Verify
 
 ```powershell
-python -m unittest discover -s tests -v   # 57 tests: engine, auth, workflow, comms, encryption, E2E, pilot metrics
+python -m unittest discover -s tests -v   # 102 tests: engine, auth, workflow, comms, encryption, evidence, AI, backup, E2E, pilot
 ```
 
 Tests prove the load-bearing claims, not just the happy path: tenant isolation
@@ -70,11 +77,11 @@ and a client reply automatically resumes the workflow.
 | # | Capability | Where |
 |---|---|---|
 | 1 | Multi-client workspace, tenant-isolated by firm | `server.py` (all queries scoped by `firm_id`) |
-| 2 | Recurring monthly GST workflow with enforced state machine | `jobs` + `TRANSITIONS`; job auto-created per client/period, GSTR-3B due 20th next month |
-| 3 | Document ingestion: CSV uploads (books / GSTR-2B, extended R1 schema: doc types, IMS, cess, POS, RCM/import/ISD flags), versioned documents, invoice-text extraction with per-field confidence (low-confidence held for verification, never auto-booked) | `/upload`, `gst_engine.extract_invoice_text` |
-| 4 | Invoice validation: GSTIN format + **checksum** (not proof of registration), recipient GSTIN, arithmetic incl. cess, tax-rate, place-of-supply tax-head + per-head symmetry | `gst_engine.validate_row` |
-| 5 | Purchase register vs GSTR-2B reconciliation incl. IMS states, 2B ITC categories, credit/debit notes, amendments, RCM/import/ISD channels, cross-period duplicates — five ITC layers kept separate (books / portal / reconciliation / potential eligibility / CA-approved); uncertain items are conditional, never silently eligible | `gst_engine.reconcile` |
-| 6 | Client follow-ups (queued drafts) + evidence-based feedback loop: replies are recorded with an event id (duplicates ignored) and move items to *awaiting verification*; only a note **plus evidence reference** resolves a blocking exception | `/request-documents`, `/client-reply`, `/resolve-exception` |
+| 2 | Recurring GST workflow with enforced state machine. Monthly filers: GSTR-1 11th / GSTR-3B 20th. QRMP: M1/M2 are PMT-06 payment jobs (25th, optional IFF 13th, **no monthly GSTR-2B**), M3 is quarterly return preparation (GSTR-1 13th; GSTR-3B **22nd Category-X states / 24th Category-Y** by registration state) with GSTR-2BQ ingestion (generated 14th after quarter-end). Scheduler auto-creates period jobs and recovers interrupted work | `jobs` + `TRANSITIONS` + `apply_transition`, `gst_engine.filing_schedule/quarterly_obligations`, Asia/Kolkata `current_period` |
+| 3 | Document ingestion via versioned adapters (`gst_import.py`, parser `gst-import-2026.1`): purchase-register CSV/XLSX, GSTR-2B/GSTR-2BQ CSV/JSON/XLSX, IMS fields, amendments/notes, import/ISD data. All-or-nothing parse (unknown formats quarantined, nothing partially ingested), declared-period validation vs job (mismatch quarantined 409), hash/source/period/version provenance, Excel resource limits, versioned documents, invoice-text extraction (low-confidence held) | `/upload`, `gst_import.py`, `gst_engine.extract_invoice_text` |
+| 4 | Invoice validation on **both** datasets: GSTIN format+checksum (never proof of registration), recipient GSTIN, arithmetic incl. cess, explicit place-of-supply (missing → `POS_UNKNOWN`), tax-head by supplier-state vs POS, per-head comparison on matched pairs | `gst_engine.validate_row` |
+| 5 | Purchase register vs GSTR-2B/2BQ reconciliation through one unified eligibility gate: reported → potential → evidence-verified → claim-ready → CA-approved amounts kept separate with per-invoice blockers; IMS/category unknown = conditional; duplicates/portal ambiguity, claimed-vs-book cross-period, RCM (matched + payment evidence), import/ISD (verified evidence documents), §17(5) classification all gate claim-readiness | `gst_engine.reconcile` + `_eligibility_decision` |
+| 6 | Client follow-ups with consent gate, atomic queue claiming, stable provider idempotency, signed delivery + delivery callbacks, dead-letter escalation, verified-sender inbound (missing sender rejected), stored attachments; replies move items to *awaiting verification* only — resolution requires a **verified evidence document** (four-eyes for high-risk types) | `/request-documents`, `/comms/process-queue`, `/webhooks/*`, `/resolve-exception` |
 | 7 | Review-ready filing package (JSON / workpaper CSV / HTML) with package hash, immutable CA approval snapshot bound to the exact data version (any later financial change invalidates it), run history + diff since previous reconciliation, hash-chained audit trail; hard blockers can never be overridden | `/package`, `/approve`, `/record-filing` |
 
 ### Deterministic by design
@@ -103,15 +110,22 @@ append-only `audit_log` with actor, action and detail.
 ## Architecture
 
 ```
-static/            dashboard (clients, jobs, exceptions, ITC, audit, package download)
-server.py          stdlib HTTP API · SQLite · tenant isolation · workflow state machine
-gst_engine.py      deterministic GSTIN checksum, validation, reconciliation, extraction
-sample_data/       purchase_register.csv · gstr2b.csv · invoice_text.txt (built-in edge cases)
-tests/             engine taxonomy + API authorization/gate/feedback-loop tests
+static/            dashboard (DOM-safe rendering only; no innerHTML)
+server.py          stdlib HTTP API · SQLite · tenant isolation · central transitions · evidence service · scheduler
+gst_engine.py      deterministic eligibility gate, reconciliation, calendar (rule-set versioned)
+gst_import.py      versioned source adapters (CSV / portal JSON / XLSX), quarantine on unknown formats
+ai_worker.py       bounded AI (explain/extract/draft/propose only; template mode labelled when no model configured)
+backup.py          AES-256-GCM encrypted backups (same GST_DB_PATH resolution as server)
+audit_verify.py    standalone hash-chain + checkpoint-prefix verifier
+encryption_check.py deployment gate over actual resolved DB/WAL/evidence/temp/backup/key paths
+pilot_harness.py   SYNTHETIC pilot metrics runner (never customer evidence)
+sample_data/       purchase_register.csv · gstr2b.csv · golden_*.csv (+ GOLDEN_SHA256.txt) · invoice_text.txt
+tests/             102 tests: engine, eligibility, auth, evidence, comms, imports, backup, audit, AI, E2E, pilot
 ```
 
-Data model: `firms, users, clients, jobs, invoices(books|gstr2b), documents,
-exceptions, communications, recon_results, summaries, audit_log` — all firm-scoped.
+Data model: `firms, users, clients, jobs, invoices(books|gstr2b|gstr2bq), documents,
+evidence_documents, exceptions, communications, recon_results, summaries, recon_runs,
+approvals, ai_decisions, timing_events, audit_log, audit_checkpoints` — all firm-scoped.
 
 ## Sample data story (Acme Retail, Nov 2026)
 
@@ -130,10 +144,13 @@ bad-checksum GSTIN (XX-500), wrong tax head (DL-103), missing in books (TN-88).
   (see gate above). Encryption at rest for the **live DB/WAL remains a deployment
   attestation** (encrypted volume + encrypted backups, tested in-app); do not
   accept real client data until attested — see `deploy/ENCRYPTION.md`.
-- **Retention/deletion:** CA-only client deletion and closed-job purge endpoints exist;
-  a DPDP-aligned retention schedule per firm still needs legal confirmation.
-- **WhatsApp/email are queued drafts**, not sent via a provider. Wire Meta WhatsApp
-  Cloud API / SES behind `communications` without changing the workflow.
+- **Retention/deletion:** legal-hold-aware deletion cascades (rows + evidence files +
+  AI records), scheduled retention sweep, idempotent purge. A DPDP-aligned retention
+  schedule per firm still needs legal confirmation before customer use.
+- **WhatsApp/email delivery is NOT live-verified:** provider adapters, queue claiming,
+  delivery callbacks and signed webhooks are implemented and tested against a fake
+  provider only. Wire the real provider (credentials + consent artefacts required)
+  behind `communications`; until then messages honestly stay queued/draft.
 - **No GST-portal automation.** Filing records an acknowledgement from the authorised
   process; the product does not claim a return was submitted. Portal scraping/credential
   sharing is deliberately excluded.

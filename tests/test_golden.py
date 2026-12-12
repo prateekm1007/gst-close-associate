@@ -77,6 +77,11 @@ class TestGolden(unittest.TestCase):
         self.assertEqual(s["book_reported_itc"], EXPECTED_BOOKS)
         self.assertEqual(s["portal_reported_itc"], EXPECTED_PORTAL)
         self.assertEqual(s["itc_eligible_recommended"], EXPECTED_ELIGIBLE)   # layer 4
+        # R5 unified-gate layers, hand-derived: potential = matched gross (57459.94 normal) + import 18000 + ISD 1800
+        self.assertEqual(s["potential_amount"], "77259.94")
+        self.assertEqual(s["evidence_verified_amount"], "29859.94")  # import/ISD unverified in this fixture
+        self.assertEqual(s["claim_ready_amount"], "29859.94")
+        self.assertEqual(s["reported_amount"], EXPECTED_BOOKS)
         self.assertIsNone(s["ca_approved_itc"])                              # layer 5: engine never approves
         # R4: unsupported import/ISD amounts stay IN at-risk (only evidence-verified amounts leave it)
         self.assertEqual(s["itc_at_risk"], "49200.00")                       # 79059.94-29859.94-0(verified)-0
