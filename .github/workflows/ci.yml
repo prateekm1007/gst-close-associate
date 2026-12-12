@@ -34,7 +34,7 @@ jobs:
           pip install pip-audit
           pip-audit -r requirements.txt
       - name: Golden fixture integrity (SHA-256 manifest)
-        run: sha256sum -c sample_data/GOLDEN_SHA256.txt
+        run: tr -d '\r' < sample_data/GOLDEN_SHA256.txt | sha256sum -c -
       - name: Database migration check (fresh + idempotent re-run)
         run: |
           export GST_DB_PATH="$RUNNER_TEMP/migration-check.db"

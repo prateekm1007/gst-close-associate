@@ -1,0 +1,3 @@
+# Deterministic line endings everywhere: golden fixture hashes (GOLDEN_SHA256.txt)
+# are computed over LF-normalised bytes, so checkouts must be LF on every OS.
+* text=auto eol=lf
