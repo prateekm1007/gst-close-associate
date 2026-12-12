@@ -13,7 +13,7 @@ class TestSecurity(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         server.DB_PATH = os.path.join(cls.tmp, "test.db")
-        c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
         cls.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()

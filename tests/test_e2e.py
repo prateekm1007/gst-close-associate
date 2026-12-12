@@ -4,14 +4,15 @@ import hashlib, hmac, json, os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server
-from test_api import Client, CA, STAFF
+from test_api import Client, CA, STAFF, upload_verified_evidence
 
-BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-         "E-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18\n"
-         "E-2,2026-11-02,27AAKCS1234A1ZS,MH Supplier,20000.00,1800.00,1800.00,0.00,23600.00,18\n")
-PORTAL = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-          "E-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18\n"
-          "E-2,2026-11-02,27AAKCS1234A1ZS,MH Supplier,19000.00,1710.00,1710.00,0.00,22420.00,18\n")  # E-2 amount mismatch
+_IMS = "ims_status,itc_category,ims_applicable,itc_category_applicable\n"
+BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate," + _IMS +
+         "E-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,accepted,available,Y,Y\n"
+         "E-2,2026-11-02,27AAKCS1234A1ZS,MH Supplier,20000.00,1800.00,1800.00,0.00,23600.00,18,accepted,available,Y,Y\n")
+PORTAL = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate," + _IMS +
+          "E-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,accepted,available,Y,Y\n"
+          "E-2,2026-11-02,27AAKCS1234A1ZS,MH Supplier,19000.00,1710.00,1710.00,0.00,22420.00,18,accepted,available,Y,Y\n")  # E-2 amount mismatch
 
 
 class TestE2E(unittest.TestCase):
@@ -20,7 +21,7 @@ class TestE2E(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp()
         server.DB_PATH = os.path.join(cls.tmp, "test.db")
         server.WEBHOOK_SECRET = "e2e-webhook-secret"
-        c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
         cls.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -40,7 +41,9 @@ class TestE2E(unittest.TestCase):
         self.assertEqual(code, 201, data)
         job = f"job-{data['client_id']}-2026-11"
         _, d = self.ca.call("GET", f"/api/jobs/{job}")
-        self.assertEqual(d["schedule"]["gstr3b_due"], "2027-01-25")  # QRMP quarterly, hand-derived
+        # R3 corrected calendar: Maharashtra (27) is QRMP Category X -> 22nd; GSTR-1 -> 13th
+        self.assertEqual(d["schedule"]["gstr3b_due"], "2027-01-22")
+        self.assertEqual(d["schedule"]["gstr1_due"], "2027-01-13")
 
         # 2. failure at document stage, then recovery
         code, _ = self.ca.call("POST", f"/api/jobs/{job}/upload",
@@ -80,9 +83,10 @@ class TestE2E(unittest.TestCase):
         self.assertEqual(code, 404)
         code, _ = self.ca.call("POST", f"/api/jobs/{job}/resolve-exception/{e2['id']}", {"note": "looks fine"})
         self.assertEqual(code, 422)
+        evidence_id = upload_verified_evidence(self.ca, job, e2["id"], b"corrected invoice bytes")
         code, _ = self.ca.call("POST", f"/api/jobs/{job}/resolve-exception/{e2['id']}",
                                {"note": "corrected invoice verified against 2B amendment",
-                                "evidence_ref": "evidence://e2-corrected.pdf"})
+                                "evidence_id": evidence_id})
         self.assertEqual(code, 200)
 
         # 6. workpaper + CA approval; then stale-approval invalidation on changed data
@@ -101,8 +105,9 @@ class TestE2E(unittest.TestCase):
         _, d = self.ca.call("GET", f"/api/jobs/{job}")
         for e in d["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):
+                ev_id = upload_verified_evidence(self.ca, job, e["id"], b"re-verification bytes")
                 self.ca.call("POST", f"/api/jobs/{job}/resolve-exception/{e['id']}",
-                             {"note": "re-verified", "evidence_ref": "evidence://e2-corrected.pdf"})
+                             {"note": "re-verified", "evidence_id": ev_id})
         code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "re-reviewed"})
         self.assertEqual(code, 200, data)
         code, data = self.ca.call("POST", f"/api/jobs/{job}/record-filing", {"acknowledgement": "ACK-E2E-1"})

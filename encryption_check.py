@@ -21,8 +21,10 @@ def main():
     args = ap.parse_args()
 
     def under(path, root):
-        path = os.path.abspath(path)
-        root = os.path.abspath(root)
+        # R3: resolve symlinks/junctions before containment checks (a symlinked
+        # data dir pointing off the encrypted volume must FAIL, not pass by spelling)
+        path = os.path.realpath(path)
+        root = os.path.realpath(root)
         return path == root or path.startswith(root + os.sep)
 
     failures = []

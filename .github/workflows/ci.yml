@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, r1, r2, r3]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install optional crypto dependency (encrypted backups)
+        run: pip install -r requirements.txt
+      - name: Byte-compile all sources
+        run: python -m compileall -q server.py gst_engine.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
+      - name: Run full test suite
+        run: python -m unittest discover -s tests -v
+      - name: Verify no plaintext demo-password path in production code paths
+        run: |
+          python - <<'PY'
+          import server
+          # production gate must fail closed without attestation/TLS/demo constraints
+          errs = server.production_gate_errors(True, False, False, False, False)
+          assert any("attestation" in e for e in errs), errs
+          assert any("TLS" in e for e in errs), errs
+          print("production gate OK:", errs)
+          PY

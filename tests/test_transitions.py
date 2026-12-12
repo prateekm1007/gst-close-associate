@@ -7,8 +7,8 @@ from test_api import Client, CA, STAFF
 
 VERDE = "job-cl-verde-2026-11"
 NORTH = "job-cl-northwind-2026-11"
-MATCHED_BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-                 "V-1,2026-11-02,27AAKCS1234A1ZS,MH Supplier,10000.00,0.00,0.00,1800.00,11800.00,18\n")
+MATCHED_BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,ims_status,itc_category,ims_applicable,itc_category_applicable\n"
+                 "V-1,2026-11-02,27AAKCS1234A1ZS,MH Supplier,10000.00,0.00,0.00,1800.00,11800.00,18,accepted,available,Y,Y\n")
 MATCHED_PORTAL = MATCHED_BOOKS
 
 
@@ -17,7 +17,7 @@ class TestTransitions(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         server.DB_PATH = os.path.join(cls.tmp, "test.db")
-        c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
         cls.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()

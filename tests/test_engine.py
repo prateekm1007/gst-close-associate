@@ -64,14 +64,22 @@ class TestPreR1Regressions(unittest.TestCase):
         self.assertEqual(fields["invoice_no"], "SI-777")
 
     def test_filing_schedules(self):
+        # R3 corrected calendar (supersedes R2's universal-25th expectations):
+        # monthly GSTR-1 11th / 3B 20th; QRMP GSTR-1 13th, state-wise 3B, IFF 13th, PMT-06 25th.
         self.assertEqual(e.filing_schedule("2026-11")["gstr1_due"], "2026-12-11")
         self.assertEqual(e.filing_schedule("2026-11")["gstr3b_due"], "2026-12-20")
-        q = e.filing_schedule("2026-12", is_qrmp=True)
-        self.assertEqual(q["gstr1_due"], "2027-01-25")
+        q = e.filing_schedule("2026-12", is_qrmp=True)  # no state -> Category Y default 24th, labelled
+        self.assertEqual(q["gstr1_due"], "2027-01-13")
+        self.assertEqual(q["gstr3b_due"], "2027-01-24")
+        self.assertEqual(q["pmt06_due"], "2027-01-25")
         self.assertEqual(q["invoice_upload_due"], "2027-01-13")
-        q2 = e.filing_schedule("2027-02", is_qrmp=True)  # Jan-Mar quarter
+        qx = e.filing_schedule("2026-12", is_qrmp=True, state_code="27")  # Maharashtra = Category X
+        self.assertEqual(qx["gstr3b_due"], "2027-01-22")
+        self.assertEqual(qx["state_category"], "X")
+        q2 = e.filing_schedule("2027-02", is_qrmp=True, state_code="29")  # Karnataka = Category X, Jan-Mar quarter
         self.assertEqual(q2["quarter_end_period"], "2027-03")
-        self.assertEqual(q2["gstr3b_due"], "2027-04-25")
+        self.assertEqual(q2["gstr3b_due"], "2027-04-22")
+        self.assertEqual(q2["gstr1_due"], "2027-04-13")
 
 
 if __name__ == "__main__":

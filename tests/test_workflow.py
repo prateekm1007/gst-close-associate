@@ -5,7 +5,7 @@ import json, os, sys, tempfile, threading, unittest, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server
-from test_api import Client, CA, STAFF
+from test_api import Client, CA, STAFF, upload_verified_evidence
 
 JOB = "job-cl-acme-2026-11"
 VERDE_JOB = "job-cl-verde-2026-11"
@@ -16,7 +16,7 @@ class TestWorkflow(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         server.DB_PATH = os.path.join(cls.tmp, "test.db")
-        c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
         cls.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -43,8 +43,9 @@ class TestWorkflow(unittest.TestCase):
         target = next(e for e in excs if e["invoice_no"] == "MH-900")
         code, data = self.staff.call("POST", f"/api/jobs/{JOB}/resolve-exception/{target['id']}", {"note": "ok"})
         self.assertEqual(code, 422); self.assertEqual(data.get("code"), "EVIDENCE_REQUIRED")
+        evidence_id = upload_verified_evidence(self.staff, JOB, target["id"])
         code, _ = self.staff.call("POST", f"/api/jobs/{JOB}/resolve-exception/{target['id']}",
-                                  {"note": "supplier confirmed filing", "evidence_ref": "evidence://mh900-confirmation"})
+                                  {"note": "supplier confirmed filing", "evidence_id": evidence_id})
         self.assertEqual(code, 200)
 
     def test_c_idempotent_followup_and_key_reuse_conflict(self):
@@ -78,8 +79,10 @@ class TestWorkflow(unittest.TestCase):
     def test_e_approval_snapshot_binding_and_invalidation(self):
         _, excs = self._open_exceptions()
         for e in excs:
-            code, _ = self.staff.call("POST", f"/api/jobs/{JOB}/resolve-exception/{e['id']}",
-                                      {"note": "verified", "evidence_ref": "evidence://verified-1"})
+            resolver = self.ca if e["owner"] == "ca" else self.staff
+            evidence_id = upload_verified_evidence(resolver, JOB, e["id"])
+            code, _ = resolver.call("POST", f"/api/jobs/{JOB}/resolve-exception/{e['id']}",
+                                    {"note": "verified", "evidence_id": evidence_id})
             self.assertEqual(code, 200)
         code, data = self.ca.call("POST", f"/api/jobs/{JOB}/approve", {"note": "reviewed package"})
         self.assertEqual(code, 200, data)
@@ -119,7 +122,7 @@ class TestWorkflow(unittest.TestCase):
     def test_g_concurrent_reruns_consistent_and_chain_valid(self):
         results = []
         def worker():
-            cl = Client(self.port); cl.login(*CA)
+            cl = Client(self.port); cl.login(*STAFF)  # staff (assigned Acme) avoids CA TOTP-window waits; rerun is role-agnostic
             code, _d = cl.call("POST", f"/api/jobs/{JOB}/run-reconciliation", {})
             results.append(code)
         threads = [threading.Thread(target=worker) for _ in range(4)]

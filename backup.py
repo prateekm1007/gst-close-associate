@@ -48,6 +48,8 @@ def _snapshot_bytes(db_path):
 
 
 def do_backup(args):
+    if os.environ.get("GST_ENV") == "production" and not (args.key_file or args.passphrase or os.environ.get("GST_BACKUP_PASSPHRASE")):
+        raise SystemExit("PRODUCTION: plaintext backups are prohibited - pass --key-file or --passphrase (see deploy/ENCRYPTION.md)")
     data = _snapshot_bytes(args.db)
     os.makedirs(args.out, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

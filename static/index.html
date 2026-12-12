@@ -50,8 +50,9 @@
         <button class="secondary" onclick="processQueue()">Deliver queued messages</button>
       </div>
       <div class="actions">
-        <label style="color:var(--muted)">Upload purchase register CSV <input type="file" accept=".csv" onchange="uploadFile(this,'books')"></label>
-        <label style="color:var(--muted)">Upload GSTR-2B CSV <input type="file" accept=".csv" onchange="uploadFile(this,'gstr2b')"></label>
+        <label style="color:var(--muted)">Upload purchase register (CSV/Excel) <input type="file" accept=".csv,.xlsx,.json" onchange="uploadFile(this,'books')"></label>
+        <label style="color:var(--muted)">Upload GSTR-2B (CSV/Excel/JSON) <input type="file" accept=".csv,.xlsx,.json" onchange="uploadFile(this,'gstr2b')"></label>
+        <input id="evidenceFile" type="file" style="display:none" onchange="onEvidenceFile(this)">
         <label style="color:var(--muted)">Upload invoice (.txt) <input type="file" accept=".txt" onchange="uploadFile(this,'invoice_text')"></label>
       </div>
       <div id="itcBox"></div>

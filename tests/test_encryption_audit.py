@@ -15,7 +15,7 @@ class TestEncryptionAndAudit(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         server.DB_PATH = os.path.join(cls.tmp, "cas.db")
-        c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
         cls.db = server.DB_PATH
         cls.key = os.path.join(cls.tmp, "backup.key")
         with open(cls.key, "wb") as f:

@@ -1,4 +1,7 @@
 gst.db
+gst.db-wal
+gst.db-shm
 __pycache__/
 backups/
+data/
 *.pyc

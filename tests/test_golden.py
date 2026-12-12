@@ -14,8 +14,11 @@ RECIPIENT = "27AABCA7788B1Z" + e.gstin_checksum_digit("27AABCA7788B1Z")
 OTHER_RECIPIENT = "07AAECM5678B2ZF"  # a different, format-valid GSTIN
 
 def row(inv, gstin, name, taxable, cgst="0", sgst="0", igst="0", cess="0", total=None, **kw):
+    # R3: explicit non-applicability by default; rows with an IMS status/category
+    # carry it explicitly, so missing values are never silently assumed.
     r = {"invoice_no": inv, "supplier_gstin": gstin, "supplier_name": name, "taxable": taxable,
-         "cgst": cgst, "sgst": sgst, "igst": igst, "cess": cess, "gst_rate": "18"}
+         "cgst": cgst, "sgst": sgst, "igst": igst, "cess": cess, "gst_rate": "18",
+         "ims_applicable": "N", "itc_category_applicable": "N"}
     r["total"] = total if total is not None else str(float(taxable) + float(cgst) + float(sgst) + float(igst) + float(cess))
     r.update(kw)
     return r
@@ -24,13 +27,13 @@ BOOKS = [
     row("INV-A1", MH, "MH Supplier", "100000", cgst="9000", sgst="9000", cess="1000"),            # tax 19000 incl cess
     row("INV-A2", DL, "DL Supplier", "50000", igst="9000"),                                        # IMS pending in portal
     row("INV-A3", GJ, "GJ Supplier", "20000", igst="3600"),                                        # 2B unavailable
-    row("CN-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", doc_type="CN", original_invoice_no="INV-A1"),
-    row("DN-1", DL, "DL Supplier", "5000", igst="900", doc_type="DN", original_invoice_no="INV-A2"),
+    row("CN-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", doc_type="CN", original_invoice_no="INV-A1", original_invoice_date="2026-11-04"),
+    row("DN-1", DL, "DL Supplier", "5000", igst="900", doc_type="DN", original_invoice_no="INV-A2", original_invoice_date="2026-11-06"),
     row("RCM-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", rcm_flag="Y", rcm_tax_paid="N"),
-    row("INV-IMP", "", "Foreign Supplier", "100000", igst="18000", import_flag="Y"),
-    row("ISD-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", isd_flag="Y"),
+    row("INV-IMP", "", "Foreign Supplier", "100000", igst="18000", import_flag="Y", boe_no="BOE-2026-001", import_igst_ref="IGST-CHALLAN-001"),
+    row("ISD-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", isd_flag="Y", isd_document_ref="ISD-DOC-001"),
     row("INV-A9", DL, "DL Supplier", "30000", igst="5400"),                                       # superseded original
-    row("INV-A9", DL, "DL Supplier", "32000", igst="5760", is_amendment="Y", amends_invoice_no="INV-A9"),
+    row("INV-A9", DL, "DL Supplier", "32000", igst="5760", is_amendment="Y", amends_invoice_no="INV-A9", original_invoice_date="2026-11-10"),
     row("POS-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", place_of_supply="29"),        # POS inter-state, booked intra
     row("REC-1", MH, "MH Supplier", "10000", cgst="900", sgst="900", recipient_gstin=OTHER_RECIPIENT),
     row("PX-1", MH, "MH Supplier", "10000", cgst="900", sgst="900"),                               # cross-period duplicate
@@ -110,6 +113,7 @@ class TestGolden(unittest.TestCase):
         for expected in [("IMS_PENDING", "INV-A2"), ("ITC_UNAVAILABLE", "INV-A3"),
                          ("RCM_ITC_CONDITIONAL", "RCM-1"), ("DUPLICATE_CROSS_PERIOD", "PX-1"),
                          ("TAX_HEAD_MISMATCH", "POS-1"), ("TAX_HEAD_MISMATCH", "INV-R2"),
+                         ("PER_HEAD_MISMATCH", "INV-R2"),
                          ("RECIPIENT_MISMATCH", "REC-1"), ("ITC_REVERSAL", "INV-REV"),
                          ("IMS_REJECTED", "INV-IMSR")]:
             self.assertIn(expected, types, expected)

@@ -12,9 +12,10 @@ customer/Phase-7 results. Real pilot metrics require authorised CA datasets
 
   python pilot_harness.py [--out pilot/synthetic_report.json]
 """
-import argparse, http.cookiejar, json, os, sys, tempfile, threading, time, urllib.request, urllib.error
+import argparse, base64, http.cookiejar, json, os, sys, tempfile, threading, time, urllib.request, urllib.error
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import server
+server.COOKIE_SECURE = False  # local harness transport only
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 DATASET_LABEL = "SYNTHETIC - generated fixtures only, NOT customer data"
@@ -58,6 +59,13 @@ class MiniClient:
     def login(self, email, pw):
         code, data = self.call("POST", "/api/auth/login", {"email": email, "password": pw}, csrf=False)
         assert code == 200, data
+        if data.get("mfa_enrollment_required"):  # CA forced-MFA (R3): enroll in harness
+            self.csrf = data["csrf_token"]
+            code, enr = self.call("POST", "/api/auth/mfa/enroll", {})
+            assert code == 200, enr
+            totp = server._totp_code(enr["secret"], int(time.time() // 30))
+            code, conf = self.call("POST", "/api/auth/mfa/confirm", {"code": totp})
+            assert code == 200, conf
         self.csrf = self.call("GET", "/api/auth/me")[1]["csrf_token"]
 
 
@@ -69,7 +77,7 @@ def _read(name):
 def run_synthetic(out_path=None, workdir=None):
     workdir = workdir or tempfile.mkdtemp()
     server.DB_PATH = os.path.join(workdir, "pilot.db")
-    c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+    c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
     srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -83,7 +91,7 @@ def run_synthetic(out_path=None, workdir=None):
                              {"name": name, "gstin": server.legal_gstin(gstin_base), "state_code": state,
                               "contact_email": "pilot@example.in", "is_qrmp": "Y" if qrmp else "N"})
         assert code == 201, data
-        return data["client_id"], f"job-{data['client_id']}-2026-11"
+        return data["client_id"], f"job-{data['client_id']}-{server.current_period()}"
 
     def upload(job, kind, fname, text):
         return ca.call("POST", f"/api/jobs/{job}/upload", {"kind": kind, "filename": fname, "content_text": text})
@@ -97,15 +105,17 @@ def run_synthetic(out_path=None, workdir=None):
                          if e["severity"] != "info" and e["status"] != "cleared"}
         tp = len(predicted_all & expected_excs); fp = len(predicted_all - expected_excs); fn = len(expected_excs - predicted_all)
         seconds = time.monotonic() - t0
-        row = {"scenario": name, "seconds": round(seconds, 2), "human_interventions": d["human_interventions"],
-               "reviewer_minutes": d["reviewer_minutes"], "status": d["status"],
+        bd = d.get("interventions_breakdown") or {}
+        row = {"scenario": name, "seconds": round(seconds, 2),
+               "human_interventions": bd.get("human_interventions_total", d["human_interventions"]),
+               "reviewer_minutes": bd.get("reviewer_minutes_measured", 0), "status": d["status"],
                "exceptions_expected": sorted(list(x) for x in expected_excs),
                "exceptions_predicted": sorted(list(x) for x in predicted_all),
                "tp": tp, "fp": fp, "fn": fn, "failures_injected": failures, "recoveries": recoveries}
         scenarios.append(row)
         totals.update({"tp": totals["tp"] + tp, "fp": totals["fp"] + fp, "fn": totals["fn"] + fn,
-                       "interventions": totals["interventions"] + d["human_interventions"],
-                       "minutes": totals["minutes"] + d["reviewer_minutes"],
+                       "interventions": totals["interventions"] + row["human_interventions"],
+                       "minutes": totals["minutes"] + row["reviewer_minutes"],
                        "completed": totals["completed"] + (1 if d["status"] in ("filed", "closed") else 0),
                        "failures": totals["failures"] + failures, "recoveries": totals["recoveries"] + recoveries,
                        "seconds": totals["seconds"] + seconds})
@@ -115,8 +125,15 @@ def run_synthetic(out_path=None, workdir=None):
         _, d = ca.call("GET", f"/api/jobs/{job}")
         for e in d["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):
+                code, up = ca.call("POST", f"/api/jobs/{job}/exceptions/{e['id']}/upload-evidence",
+                                   {"filename": "evidence.txt", "content_type": "text/plain",
+                                    "content_base64": base64.b64encode(b"pilot synthetic evidence").decode()})
+                assert code == 201, up
+                code, vf = ca.call("POST", f"/api/jobs/{job}/exceptions/{e['id']}/verify-evidence",
+                                   {"evidence_id": up["evidence_id"]})
+                assert code == 200, vf
                 ca.call("POST", f"/api/jobs/{job}/resolve-exception/{e['id']}",
-                        {"note": "pilot synthetic verification", "evidence_ref": "evidence://pilot-synthetic"})
+                        {"note": "pilot synthetic verification", "evidence_id": up["evidence_id"]})
 
     def approve_and_close(job, ack):
         code, data = ca.call("POST", f"/api/jobs/{job}/approve", {"note": "pilot synthetic review"})
@@ -137,9 +154,9 @@ def run_synthetic(out_path=None, workdir=None):
         totals["ext_total"] += len(expected_ext)
         code, _ = upload(job1, "books", "bad.csv", "nope,header\n1,2")
         failures += 1
-        clean = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-                 "C-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18\n"
-                 "C-2,2026-11-02,07AAECM5678B2ZF,DL Supplier,20000.00,0.00,0.00,3600.00,23600.00,18\n")
+        clean = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,ims_status,itc_category,ims_applicable,itc_category_applicable\n"
+                 "C-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,accepted,available,Y,Y\n"
+                 "C-2,2026-11-02,07AAECM5678B2ZF,DL Supplier,20000.00,0.00,0.00,3600.00,23600.00,18,accepted,available,Y,Y\n")
         code, _ = upload(job1, "books", "books.csv", clean); assert code == 200
         code, _ = upload(job1, "gstr2b", "2b.csv", clean); assert code == 200
         recoveries += 1
@@ -154,7 +171,7 @@ def run_synthetic(out_path=None, workdir=None):
         upload(job2, "gstr2b", "gstr2b.csv", _read("gstr2b.csv"))
         expected2 = {("AMOUNT_MISMATCH", "GJ-55"), ("TAX_MISMATCH", "TN-19"), ("MISSING_IN_2B", "MH-900"),
                      ("DUPLICATE_INVOICE", "SI-001"), ("INVALID_GSTIN", "XX-500"), ("MISSING_IN_2B", "XX-500"),
-                     ("TAX_HEAD_MISMATCH", "DL-103"), ("MISSING_IN_BOOKS", "TN-88")}
+                     ("TAX_HEAD_MISMATCH", "DL-103"), ("PER_HEAD_MISMATCH", "DL-103"), ("MISSING_IN_BOOKS", "TN-88")}
         resolve_all(job2)
         approve_and_close(job2, "ACK-PILOT-S2")
         finish_scenario("sample_story", job2, expected2, t0, failures, recoveries)
@@ -172,7 +189,8 @@ def run_synthetic(out_path=None, workdir=None):
         upload(job3, "gstr2b", "golden_gstr2b.csv", _read("golden_gstr2b.csv"))
         expected3 = {("IMS_PENDING", "INV-A2"), ("ITC_UNAVAILABLE", "INV-A3"), ("RCM_ITC_CONDITIONAL", "RCM-1"),
                      ("DUPLICATE_CROSS_PERIOD", "PX-1"), ("MISSING_IN_2B", "PX-1"),
-                     ("TAX_HEAD_MISMATCH", "POS-1"), ("TAX_HEAD_MISMATCH", "INV-R2"),
+                     ("TAX_HEAD_MISMATCH", "POS-1"), ("PER_HEAD_MISMATCH", "POS-1"),
+                     ("TAX_HEAD_MISMATCH", "INV-R2"), ("PER_HEAD_MISMATCH", "INV-R2"),
                      ("RECIPIENT_MISMATCH", "REC-1"), ("ITC_REVERSAL", "INV-REV"), ("IMS_REJECTED", "INV-IMSR")}
         resolve_all(job3)
         approve_and_close(job3, "ACK-PILOT-S3")
@@ -183,7 +201,7 @@ def run_synthetic(out_path=None, workdir=None):
                                   totals["completed"], len(scenarios), totals["failures"], totals["recoveries"],
                                   totals["seconds"])
         report = {"dataset_label": DATASET_LABEL, "phase7_complete": False,
-                  "reviewer_minutes_basis": "system counters (10 min/resolve, 15 min/approve), NOT stopwatch-measured human time",
+                  "reviewer_minutes_basis": "measured via audit-trail gaps capped at 30 min/action gap (R3); legacy fixed counters no longer increment",
                   "note": "Synthetic harness measurements only. Phase 7 requires >=50 authorised real client-periods over two cycles; not run.",
                   "scenarios": scenarios, "aggregate": metrics,
                   "totals": {k: totals[k] for k in ("tp", "fp", "fn", "interventions", "minutes", "completed", "failures", "recoveries")}}

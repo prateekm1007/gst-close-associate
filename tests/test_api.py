@@ -1,6 +1,21 @@
-import http.cookiejar, json, os, sys, tempfile, threading, unittest, urllib.request, urllib.error
+import base64, http.cookiejar, json, os, sys, tempfile, threading, time, unittest, urllib.request, urllib.error
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server
+server.COOKIE_SECURE = False  # test transport is plain HTTP on loopback
+_MFA_SECRETS = {}
+_LOGIN_LOCK = threading.Lock()
+
+
+def upload_verified_evidence(client, job, exc_id, text=b"supplier confirmation evidence"):
+    code, data = client.call("POST", f"/api/jobs/{job}/exceptions/{exc_id}/upload-evidence",
+                             {"filename": "evidence.txt", "content_type": "text/plain",
+                              "content_base64": base64.b64encode(text).decode()})
+    assert code == 201, data
+    evidence_id = data["evidence_id"]
+    code, data = client.call("POST", f"/api/jobs/{job}/exceptions/{exc_id}/verify-evidence",
+                             {"evidence_id": evidence_id})
+    assert code == 200, data
+    return evidence_id
 
 CA = ("ca@sharmaca.in", "SharmaCA@123")
 STAFF = ("staff@sharmaca.in", "Staff@12345")
@@ -16,12 +31,31 @@ class Client:
         self.csrf = None
 
     def login(self, email, pw):
-        code, data = self.call("POST", "/api/auth/login", {"email": email, "password": pw}, csrf=False)
-        assert code == 200, data
-        code, me = self.call("GET", "/api/auth/me")
-        assert code == 200, me
-        self.csrf = me["csrf_token"]
-        return me
+        # Serialize MFA enrollment/challenge across threads: concurrent CA logins
+        # would otherwise race enrollment and collide on TOTP replay protection.
+        with _LOGIN_LOCK:
+            code, data = self.call("POST", "/api/auth/login", {"email": email, "password": pw}, csrf=False)
+            assert code == 200, data
+            if data.get("mfa_enrollment_required"):
+                self.csrf = data["csrf_token"]
+                code, enr = self.call("POST", "/api/auth/mfa/enroll", {})
+                assert code == 200, enr
+                _MFA_SECRETS[email] = enr["secret"]
+                totp = server._totp_code(enr["secret"], int(time.time() // 30))
+                code, conf = self.call("POST", "/api/auth/mfa/confirm", {"code": totp})
+                assert code == 200, conf
+            elif data.get("mfa_required") and email in _MFA_SECRETS:
+                for _attempt in range(3):
+                    totp = server._totp_code(_MFA_SECRETS[email], int(time.time() // 30))
+                    code, data = self.call("POST", "/api/auth/login", {"email": email, "password": pw, "totp": totp}, csrf=False)
+                    if code == 200 and not data.get("mfa_required"):
+                        break
+                    time.sleep(31 - (time.time() % 30))  # wait for next TOTP window (replay consumed current)
+                assert code == 200, data
+            code, me = self.call("GET", "/api/auth/me")
+            assert code == 200, me
+            self.csrf = me["csrf_token"]
+            return me
 
     def call(self, method, path, body=None, csrf=True, extra_headers=None, opener=None):
         headers = {"Content-Type": "application/json"}
@@ -50,7 +84,7 @@ class TestAPI(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         server.DB_PATH = os.path.join(cls.tmp, "test.db")
-        c = server.conn(); server.migrate(c); server.seed_demo(c); c.close()
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
         cls.srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.port = cls.srv.server_address[1]
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
@@ -99,8 +133,10 @@ class TestAPI(unittest.TestCase):
         _, detail = self.ca.call("GET", f"/api/jobs/{JOB}")
         for e in detail["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):
-                code, _ = self.staff.call("POST", f"/api/jobs/{JOB}/resolve-exception/{e['id']}",
-                                          {"note": "verified against evidence", "evidence_ref": "evidence://supplier-confirmation-1"})
+                # CA resolves all (incl. CA-owned TAX_HEAD): upload+verify real evidence doc first
+                evidence_id = upload_verified_evidence(self.ca, JOB, e["id"])
+                code, _ = self.ca.call("POST", f"/api/jobs/{JOB}/resolve-exception/{e['id']}",
+                                       {"note": "verified against evidence", "evidence_id": evidence_id})
                 self.assertEqual(code, 200)
         code, data = self.ca.call("POST", f"/api/jobs/{JOB}/approve", {"note": "reviewed"})
         self.assertEqual(code, 200, data); self.assertEqual(data["status"], "approved")

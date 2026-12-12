@@ -1,0 +1,179 @@
+"""Bounded AI capability layer (R3 Rule 17).
+
+Architecture: a model-provider abstraction with a fixed tool allowlist.
+DETERMINISTIC responsibilities stay in gst_engine/server: arithmetic, matching,
+eligibility gates, state transitions, evidence integrity, CA approval, filing.
+The AI worker may only: explain exceptions, extract structured data from text,
+draft client requests, and propose next actions. It has NO tool to resolve,
+approve, or file - those remain deterministic/human gates by construction.
+
+Every output is schema-validated (explanation + citations + confidence).
+Confidence below threshold, missing citations, or provider errors fall back to
+templated deterministic text and are flagged needs_human_review. Every
+decision is recorded by the caller in ai_decisions for audit.
+"""
+import json, os, re, urllib.request
+
+CONFIDENCE_THRESHOLD = 0.7
+
+RULE_LIBRARY = {
+    "MISSING_IN_2B": ("ITC is available only when the invoice is reported by the supplier in GSTR-1 and reflected in GSTR-2B (Section 16(2) conditions).",
+                      ["GST Act s.16 - conditions for ITC (verify against bare Act)"]),
+    "IMS_PENDING": ("Under the Invoice Management System the recipient must accept the invoice before ITC is available in GSTR-2B.",
+                    ["IMS framework - recipient acceptance precedes ITC availability (verify current portal behaviour)"]),
+    "IMS_REJECTED": ("A recipient-rejected invoice in IMS does not support an ITC claim unless the action is revisited with evidence.",
+                     ["IMS framework - rejected invoices excluded from ITC (verify current portal behaviour)"]),
+    "TAX_HEAD_MISMATCH": ("Tax head follows place of supply: intra-state supplies carry CGST+SGST, inter-state supplies carry IGST (Sections 7/10 IGST Act).",
+                          ["IGST Act s.7 place of supply; s.10 time/place rules (verify against bare Act)"]),
+    "BLOCKED_CREDIT_175": ("Section 17(5) blocks ITC on specified supplies regardless of invoice matching.",
+                           ["GST Act s.17(5) blocked credits (verify against bare Act)"]),
+    "DUPLICATE": ("The same invoice cannot support ITC twice; duplicates must be removed before claiming.",
+                  ["GST Act s.16 - no double claim on the same document"]),
+}
+
+
+class LocalTemplateProvider:
+    """Deterministic offline provider: evidence-grounded templates. Used when no
+    external model is configured - honest confidence, always cites engine evidence."""
+    name = "local-template"
+
+    def complete(self, task, context):
+        return None  # signals: use deterministic templates in AIWorker
+
+
+class HttpProvider:
+    """OpenAI-compatible chat-completions provider via env configuration."""
+    name = "http-llm"
+
+    def __init__(self, url=None, api_key=None, model=None):
+        self.url = url or os.environ.get("GST_AI_API_URL", "")
+        self.api_key = api_key or os.environ.get("GST_AI_API_KEY", "")
+        self.model = model or os.environ.get("GST_AI_MODEL", "gpt-4o-mini")
+
+    def complete(self, task, context):
+        if not self.url:
+            return None
+        prompt = (f"Task: {task}\nContext (JSON): {json.dumps(context, default=str)[:6000]}\n"
+                  "Respond with JSON only: {\"explanation\": str, \"citations\": [str], \"confidence\": float 0..1, \"next_action\": str}")
+        req = urllib.request.Request(self.url, method="POST",
+                                     data=json.dumps({"model": self.model,
+                                                      "messages": [{"role": "user", "content": prompt}],
+                                                      "temperature": 0}).encode(),
+                                     headers={"Content-Type": "application/json",
+                                              **({"Authorization": f"Bearer {self.api_key}"} if self.api_key else {})})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read())
+        content = data["choices"][0]["message"]["content"]
+        return _extract_json(content)
+
+
+def _extract_json(content):
+    try:
+        return json.loads(content)
+    except Exception:
+        m = re.search(r"\{.*\}", content or "", re.S)
+        if not m:
+            raise ValueError("model output is not JSON")
+        return json.loads(m.group(0))
+
+
+def _validate_output(out):
+    if not isinstance(out, dict):
+        return False, "output not an object"
+    if not str(out.get("explanation") or "").strip():
+        return False, "missing explanation"
+    citations = out.get("citations")
+    if not isinstance(citations, list) or not citations or not all(str(c).strip() for c in citations):
+        return False, "missing citations"
+    try:
+        conf = float(out.get("confidence"))
+    except Exception:
+        return False, "missing/invalid confidence"
+    if not (0.0 <= conf <= 1.0):
+        return False, "confidence out of range"
+    return True, ""
+
+
+class AIWorker:
+    """Fixed tool allowlist. There is deliberately no resolve/approve/file tool."""
+
+    ALLOWED_TOOLS = ("explain_exception", "extract_document", "draft_client_request", "propose_next_action")
+
+    def __init__(self, provider=None):
+        self.provider = provider or (HttpProvider() if os.environ.get("GST_AI_API_URL") else LocalTemplateProvider())
+
+    def execute_tool(self, tool, context):
+        if tool not in self.ALLOWED_TOOLS:
+            raise PermissionError(f"AI tool not allowed: {tool} (allowlist: {list(self.ALLOWED_TOOLS)})")
+        handler = getattr(self, f"_tool_{tool}")
+        return handler(context or {})
+
+    # -- tools ----------------------------------------------------------
+    def _tool_explain_exception(self, ctx):
+        exc = ctx.get("exception") or {}
+        etype = exc.get("type", "")
+        rule_text, rule_cites = ("", [])
+        for key, (text, cites) in RULE_LIBRARY.items():
+            if etype.startswith(key) or key in etype:
+                rule_text, rule_cites = text, cites
+                break
+        fallback = {
+            "explanation": f"{exc.get('explanation','')} Rule basis: {rule_text}".strip(),
+            "citations": list(rule_cites) + ([f"evidence:{exc.get('evidence','')}"] if exc.get("evidence") else []),
+            "confidence": 0.85 if rule_text else 0.6,
+            "next_action": exc.get("recommended_action", ""),
+        }
+        return self._run_model("explain_exception", ctx, fallback)
+
+    def _tool_extract_document(self, ctx):
+        # Delegate mechanical extraction to the deterministic extractor; the AI
+        # layer only wraps it with confidence/human-review semantics.
+        import gst_engine
+        fields, conf = gst_engine.extract_invoice_text(ctx.get("text") or "")
+        min_conf = min(conf.values()) if conf else 0.0
+        return {"explanation": f"Extracted {sum(1 for v in fields.values() if v)} fields from document text.",
+                "citations": ["deterministic-extractor:gst_engine.extract_invoice_text"],
+                "confidence": round(min_conf, 2),
+                "next_action": "human_review" if min_conf < CONFIDENCE_THRESHOLD else "proceed_to_reconciliation",
+                "extracted": fields, "field_confidence": conf,
+                "needs_human_review": min_conf < CONFIDENCE_THRESHOLD}
+
+    def _tool_draft_client_request(self, ctx):
+        excs = ctx.get("exceptions") or []
+        lines = [f"Hello {ctx.get('client_name','')}, regarding {ctx.get('period','')} GST close:"]
+        for e in excs[:10]:
+            lines.append(f"- {e.get('invoice_no')}: {e.get('recommended_action','')}")
+        return {"explanation": "\n".join(lines),
+                "citations": [f"exception:{e.get('type','')}/{e.get('invoice_no','')}" for e in excs] or ["no-open-exceptions"],
+                "confidence": 0.9, "next_action": "send_via_approved_channel"}
+
+    def _tool_propose_next_action(self, ctx):
+        exc = ctx.get("exception") or {}
+        owner = exc.get("owner", "staff")
+        action = {"client": "request_document_or_clarification", "staff": "verify_and_correct_record",
+                  "ca": "ca_review_required"}.get(owner, "review")
+        return {"explanation": f"Proposed next action ({owner}): {exc.get('recommended_action','')}",
+                "citations": [f"evidence:{exc.get('evidence','')}"] if exc.get("evidence") else ["no-evidence-linked"],
+                "confidence": 0.8, "next_action": action}
+
+    # -- model plumbing ---------------------------------------------------
+    def _run_model(self, task, context, fallback):
+        provider_name = getattr(self.provider, "name", type(self.provider).__name__)
+        try:
+            out = self.provider.complete(task, context)
+        except Exception as e:
+            return {**fallback, "provider": provider_name, "accepted": False,
+                    "rejection_reason": f"provider_error:{type(e).__name__}",
+                    "needs_human_review": True}
+        if out is None:
+            return {**fallback, "provider": provider_name, "accepted": True, "rejection_reason": "",
+                    "needs_human_review": float(fallback.get("confidence", 0)) < CONFIDENCE_THRESHOLD}
+        ok, why = _validate_output(out)
+        if not ok:
+            return {**fallback, "provider": provider_name, "accepted": False,
+                    "rejection_reason": why, "needs_human_review": True}
+        conf = float(out["confidence"])
+        return {"explanation": str(out["explanation"]), "citations": [str(c) for c in out["citations"]],
+                "confidence": conf, "next_action": str(out.get("next_action") or fallback.get("next_action", "")),
+                "provider": provider_name, "accepted": True, "rejection_reason": "",
+                "needs_human_review": conf < CONFIDENCE_THRESHOLD}

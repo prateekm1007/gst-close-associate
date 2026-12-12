@@ -13,9 +13,18 @@ monthly GST close workflow; a human CA owns professional judgement.
 
 ```powershell
 cd gst-close-associate
-python server.py --port 8000
+$env:GST_COOKIE_SECURE='0'   # localhost-http demo only; browsers drop Secure cookies over http
+python server.py --demo-mode --port 8000   # explicit demo mode (seeded demo accounts)
 # open http://127.0.0.1:8000
 ```
+
+R3 startup is fail-closed: without `--demo-mode` and without bootstrap env vars
+(`GST_BOOTSTRAP_CA_EMAIL`, `GST_BOOTSTRAP_CA_PASSWORD` ≥12 chars,
+`GST_BOOTSTRAP_FIRM_NAME`) the server refuses to start on an empty database.
+Production (`--production` or `GST_ENV=production`) additionally requires TLS
+(`--tls-cert/--tls-key`), `GST_ENCRYPTION_ATTESTED=1`, no demo accounts, and
+secure cookies. CA accounts must enrol in MFA at first login (enroll-only
+session until then); bootstrap accounts must also change password first.
 
 R2 additions: central workflow-transition validator (`apply_transition`, all
 status changes routed through it), TOTP MFA + password reset + persistent
@@ -114,12 +123,13 @@ bad-checksum GSTIN (XX-500), wrong tax head (DL-103), missing in books (TN-88).
 
 ## Honest limitations of this MVP
 
-- **Auth is real but demo-grade:** PBKDF2 passwords, server sessions, CSRF, RBAC +
-  client assignments are implemented and tested; seeded demo passwords **must be
-  changed**, and production still needs TLS termination (supported via
-  `--tls-cert/--tls-key`), rate-limit persistence, and password-reset flows before
-  real taxpayer data. Encryption at rest is a deployment control (encrypted volume/media
-  for `gst.db` and backups) — not implemented in-app; see `AUDIT_R1.md`.
+- **Auth (R3):** PBKDF2 passwords, forced CA MFA (TOTP + single-use recovery codes),
+  must-change-password on bootstrap, DB-persistent IP+account throttling, password
+  reset via queued email outbox, session revocation, secure-by-default cookies.
+  Demo seeding requires explicit `--demo-mode`; production startup fails closed
+  (see gate above). Encryption at rest for the **live DB/WAL remains a deployment
+  attestation** (encrypted volume + encrypted backups, tested in-app); do not
+  accept real client data until attested — see `deploy/ENCRYPTION.md`.
 - **Retention/deletion:** CA-only client deletion and closed-job purge endpoints exist;
   a DPDP-aligned retention schedule per firm still needs legal confirmation.
 - **WhatsApp/email are queued drafts**, not sent via a provider. Wire Meta WhatsApp

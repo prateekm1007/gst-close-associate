@@ -10,9 +10,10 @@ MH = "27AAKCS1234A1ZS"
 
 
 def row(inv, taxable, tax, **kw):
+    # explicit category applicability (R3 unknown-semantics): fixtures state it, never assumed
     r = {"invoice_no": inv, "supplier_gstin": MH, "supplier_name": "Prop Supplier",
          "taxable": str(taxable), "cgst": str(Decimal(tax) / 2), "sgst": str(Decimal(tax) / 2),
-         "igst": "0", "cess": "0", "gst_rate": "18",
+         "igst": "0", "cess": "0", "gst_rate": "18", "itc_category_applicable": "N",
          "total": str(Decimal(taxable) + Decimal(tax))}
     r.update(kw)
     return r

@@ -1,14 +1,14 @@
 {
   "dataset_label": "SYNTHETIC - generated fixtures only, NOT customer data",
   "phase7_complete": false,
-  "reviewer_minutes_basis": "system counters (10 min/resolve, 15 min/approve), NOT stopwatch-measured human time",
+  "reviewer_minutes_basis": "measured via audit-trail gaps capped at 30 min/action gap (R3); legacy fixed counters no longer increment",
   "note": "Synthetic harness measurements only. Phase 7 requires >=50 authorised real client-periods over two cycles; not run.",
   "scenarios": [
     {
       "scenario": "clean_matched",
-      "seconds": 0.19,
-      "human_interventions": 1,
-      "reviewer_minutes": 15,
+      "seconds": 0.2,
+      "human_interventions": 9,
+      "reviewer_minutes": 0.0,
       "status": "closed",
       "exceptions_expected": [],
       "exceptions_predicted": [],
@@ -20,9 +20,9 @@
     },
     {
       "scenario": "sample_story",
-      "seconds": 0.36,
-      "human_interventions": 9,
-      "reviewer_minutes": 95,
+      "seconds": 0.81,
+      "human_interventions": 34,
+      "reviewer_minutes": 0.0,
       "status": "closed",
       "exceptions_expected": [
         [
@@ -48,6 +48,10 @@
         [
           "MISSING_IN_BOOKS",
           "TN-88"
+        ],
+        [
+          "PER_HEAD_MISMATCH",
+          "DL-103"
         ],
         [
           "TAX_HEAD_MISMATCH",
@@ -84,6 +88,10 @@
           "TN-88"
         ],
         [
+          "PER_HEAD_MISMATCH",
+          "DL-103"
+        ],
+        [
           "TAX_HEAD_MISMATCH",
           "DL-103"
         ],
@@ -92,7 +100,7 @@
           "TN-19"
         ]
       ],
-      "tp": 8,
+      "tp": 9,
       "fp": 0,
       "fn": 0,
       "failures_injected": 1,
@@ -100,9 +108,9 @@
     },
     {
       "scenario": "golden_dataset",
-      "seconds": 0.45,
-      "human_interventions": 12,
-      "reviewer_minutes": 125,
+      "seconds": 1.06,
+      "human_interventions": 46,
+      "reviewer_minutes": 0.0,
       "status": "closed",
       "exceptions_expected": [
         [
@@ -128,6 +136,14 @@
         [
           "MISSING_IN_2B",
           "PX-1"
+        ],
+        [
+          "PER_HEAD_MISMATCH",
+          "INV-R2"
+        ],
+        [
+          "PER_HEAD_MISMATCH",
+          "POS-1"
         ],
         [
           "RCM_ITC_CONDITIONAL",
@@ -172,6 +188,14 @@
           "PX-1"
         ],
         [
+          "PER_HEAD_MISMATCH",
+          "INV-R2"
+        ],
+        [
+          "PER_HEAD_MISMATCH",
+          "POS-1"
+        ],
+        [
           "RCM_ITC_CONDITIONAL",
           "RCM-1"
         ],
@@ -188,7 +212,7 @@
           "POS-1"
         ]
       ],
-      "tp": 10,
+      "tp": 12,
       "fp": 0,
       "fn": 0,
       "failures_injected": 0,
@@ -198,20 +222,20 @@
   "aggregate": {
     "exception_precision": 1.0,
     "exception_recall": 1.0,
-    "human_interventions_per_client_period": 7.333333333333333,
-    "avg_reviewer_minutes_per_client_period": 78.33333333333333,
+    "human_interventions_per_client_period": 29.666666666666668,
+    "avg_reviewer_minutes_per_client_period": 0.0,
     "extraction_accuracy": 1.0,
     "workflow_completion_rate": 1.0,
     "failure_rate": 0.6666666666666666,
     "recovery_rate": 1.0,
-    "avg_seconds_per_workflow": 0.3333333333333333
+    "avg_seconds_per_workflow": 0.6926666666665066
   },
   "totals": {
-    "tp": 18,
+    "tp": 21,
     "fp": 0,
     "fn": 0,
-    "interventions": 22,
-    "minutes": 235,
+    "interventions": 89,
+    "minutes": 0.0,
     "completed": 3,
     "failures": 2,
     "recoveries": 2
