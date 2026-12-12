@@ -130,7 +130,7 @@ class TestR4Security(unittest.TestCase):
                                    "content_text": json.dumps(payload)})
         self.assertEqual(code, 409); self.assertEqual(data.get("code"), "PERIOD_MISMATCH")
         _, d = self.ca.call("GET", f"/api/jobs/{job}")
-        self.assertTrue(any("mismatch_quarantined" in (x.get("extracted") or "") for x in d["documents"]))
+        self.assertTrue(any('"quarantined": true' in (x.get("extracted") or "") and "does not match" in (x.get("extracted") or "") for x in d["documents"]))
 
     def test_e_excel_bomb_and_entry_limits(self):
         # expansion ratio bomb: 2MB of zeros compresses tiny
