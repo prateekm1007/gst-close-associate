@@ -1,0 +1,4 @@
+gst.db
+__pycache__/
+backups/
+*.pyc

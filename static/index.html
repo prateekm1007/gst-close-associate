@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GST Close Associate — AI Employee for CA Firms</title><link rel="stylesheet" href="styles.css"></head>
+<body><div class="layout">
+<aside>
+  <div><div class="logo">GST Close <span>Associate</span></div>
+  <div class="tag">An AI employee for CA firms — it completes the monthly GST close, a CA approves it.</div></div>
+  <div><label>Signed in as (demo)</label>
+    <select id="userSel" onchange="setUser(this.value)">
+      <option value="ca@sharmaca.in">R. Sharma, FCA — CA reviewer (Sharma &amp; Co)</option>
+      <option value="staff@sharmaca.in">Priya Nair — Staff (Sharma &amp; Co)</option>
+      <option value="ca@patelassociates.in">A. Patel, FCA — CA reviewer (Patel Associates)</option>
+    </select></div>
+  <div class="sidecard"><h4 id="firmName">Firm</h4><div class="tag" id="firmPlan"></div></div>
+  <div><label>Clients (tenant-isolated)</label><div id="clientList"></div></div>
+  <div class="sidecard"><h4>How autonomy works</h4><div class="tag">
+    Automatic: recurring jobs, document requests, extraction, matching, exception drafts.<br><br>
+    CA only: tax judgements, filing approval. Blocking exceptions gate approval.</div></div>
+</aside>
+<main>
+  <h1 id="dashTitle">Monthly GST close</h1>
+  <div class="sub">Give it a client portfolio and accounting data. It coordinates collection, reconciles books vs GSTR-2B, resolves routine exceptions and presents a review-ready package.</div>
+  <div class="kpis" id="kpis"></div>
+  <div id="notice"></div>
+
+  <h2>Compliance jobs — Nov 2026 (GSTR-3B due 20 Dec)</h2>
+  <div class="card">
+    <table><thead><tr><th>Client</th><th>Status</th><th>Due</th><th>Match rate</th><th>Open / blocking</th><th>ITC eligible (₹)</th><th>Human interventions</th></tr></thead>
+    <tbody id="jobRows"></tbody></table>
+    <div class="muted" style="margin-top:8px">Click a job to open its workspace. <span id="jobHint">Acme Retail has sample books + GSTR-2B pre-loaded — try Request documents → Simulate client reply → Resolve → Approve.</span></div>
+  </div>
+
+  <div id="workspace" style="display:none">
+    <h2 id="wsTitle">Job workspace</h2>
+    <div class="card">
+      <div id="wsMeta" class="muted"></div>
+      <div class="actions">
+        <button onclick="act('request-documents',{channel:'whatsapp'})">Request documents (WhatsApp)</button>
+        <button class="secondary" onclick="act('request-documents',{channel:'email'})">Request by email</button>
+        <button class="accent" onclick="clientReply()">Simulate client reply &amp; resume</button>
+        <button class="secondary" onclick="act('run-reconciliation',{})">Re-run reconciliation</button>
+      </div>
+      <div class="actions">
+        <label style="color:var(--muted)">Upload purchase register CSV <input type="file" accept=".csv" onchange="uploadFile(this,'books')"></label>
+        <label style="color:var(--muted)">Upload GSTR-2B CSV <input type="file" accept=".csv" onchange="uploadFile(this,'gstr2b')"></label>
+        <label style="color:var(--muted)">Upload invoice (.txt) <input type="file" accept=".txt" onchange="uploadFile(this,'invoice_text')"></label>
+      </div>
+      <div id="itcBox"></div>
+      <h3 style="margin-top:16px">Exceptions — investigated, evidence-linked</h3>
+      <div id="excBox"></div>
+      <h3 style="margin-top:16px">Reconciliation results</h3>
+      <div id="resBox"></div>
+      <div class="actions" style="margin-top:14px">
+        <button class="accent" onclick="approve(false)">CA approve package</button>
+        <button class="secondary" onclick="approve(true)">Approve with override</button>
+        <button onclick="act('record-filing',{})">Record filing</button>
+        <button class="secondary" onclick="act('close',{})">Close job</button>
+        <a id="pkgJson" target="_blank"><button class="secondary">Package JSON</button></a>
+        <a id="pkgCsv" target="_blank"><button class="secondary">Workpaper CSV</button></a>
+        <a id="pkgHtml" target="_blank"><button class="secondary">Workpaper HTML</button></a>
+      </div>
+      <div class="muted">Approval requires the CA role and no open blocking exceptions (unless override with a recorded note). Filing can only be recorded after approval.</div>
+    </div>
+    <div class="grid2">
+      <div class="card"><h3>Documents</h3><div id="docBox"></div>
+        <h3 style="margin-top:14px">Client communication</h3><div id="commBox"></div></div>
+      <div class="card"><h3>Audit trail (append-only)</h3><pre id="auditBox"></pre></div>
+    </div>
+  </div>
+
+  <h2>Add a client</h2>
+  <div class="card"><form class="rowform" onsubmit="addClient(event)">
+    <div><label>Client name</label><input id="ncName" required placeholder="e.g. Sunrise Retail LLP"></div>
+    <div><label>GSTIN (15-char, checksum validated)</label><input id="ncGstin" required placeholder="27AABCS1234A1Z?"></div>
+    <div><label>State</label><input id="ncState" maxlength="2" placeholder="27"></div>
+    <div><label>Contact email</label><input id="ncEmail" type="email" placeholder="accounts@client.example"></div>
+    <button type="submit">Add + create Nov job</button></form>
+    <div class="muted" style="margin-top:8px">A client GSTIN with a bad checksum is rejected server-side — the same validation used on supplier invoices.</div></div>
+
+  <h2>What to try (2 minutes)</h2>
+  <div class="card muted">
+    1) Open <b>Acme Retail</b> → note 6 blocking exceptions and ITC at risk. 2) <b>Request documents</b> — a WhatsApp-ready draft is generated from the actual exceptions.
+    3) <b>Simulate client reply</b> — the interrupted workflow resumes automatically instead of dying at “missing”. 4) Open the <b>Patel</b> user → Acme disappears (tenant isolation). 5) As <b>staff</b>, try Approve → blocked. As CA, resolve blocking exceptions or override with a note → approve → record filing → download the workpaper.
+  </div>
+</main></div>
+<script src="app.js"></script>
+</body></html>

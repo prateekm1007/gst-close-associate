@@ -1,0 +1,10 @@
+Tax Invoice
+Supplier: Shree Traders
+GSTIN: 27AAKCS1234A1ZS
+Invoice No: SI-777
+Date: 25-Nov-2026
+Taxable value: 15000.00
+CGST: 1350.00
+SGST: 1350.00
+IGST: 0.00
+Total: 17700.00
