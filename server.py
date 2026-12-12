@@ -2191,6 +2191,13 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Buffered output (R10 corrective §13): BaseHTTPRequestHandler defaults to
+    # unbuffered wfile, which let a client receive a response and retry BEFORE
+    # the do_POST finally-block recorded the idempotency completion (observed
+    # flake on CI 3.11). Buffering flushes only after the handler method —
+    # including finally-block completion — returns, closing that race.
+    wbufsize = -1
+
     def log_message(self, *a):
         pass
 
