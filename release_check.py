@@ -1,7 +1,7 @@
 """Release-discipline verifier (R10 §21).
 
 Checks the live GitHub branch protection for `main`:
-  * required status checks exactly cover the test matrix (3.10/3.11/3.12), strict
+  * required status checks exactly cover the test matrix (3.11/3.12/3.13), strict
   * at least 1 required approving review
   * enforce_admins enabled (no routine administrator bypass)
   * force pushes and deletions disabled
@@ -19,7 +19,7 @@ import os
 import sys
 import urllib.request
 
-REQUIRED_CHECKS = {"test (3.10)", "test (3.11)", "test (3.12)"}
+REQUIRED_CHECKS = {"test (3.11)", "test (3.12)", "test (3.13)"}
 
 
 def fetch_protection(repo, branch, token):

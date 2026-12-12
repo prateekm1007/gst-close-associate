@@ -39,21 +39,21 @@
     "checks": [
       {
         "app_id": null,
-        "context": "test (3.10)"
-      },
-      {
-        "app_id": null,
         "context": "test (3.11)"
       },
       {
         "app_id": null,
         "context": "test (3.12)"
+      },
+      {
+        "app_id": null,
+        "context": "test (3.13)"
       }
     ],
     "contexts": [
-      "test (3.10)",
       "test (3.11)",
-      "test (3.12)"
+      "test (3.12)",
+      "test (3.13)"
     ],
     "contexts_url": "https://api.github.com/repos/prateekm1007/gst-close-associate/branches/main/protection/required_status_checks/contexts",
     "strict": true,

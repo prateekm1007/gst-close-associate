@@ -9,7 +9,7 @@ client follow-ups, resumes interrupted work when clients reply, and presents a
 It is *not* a chatbot, task tracker or reminder tool. It owns completion of the
 monthly GST close workflow; a human CA owns professional judgement.
 
-## Run it (zero installs, Python 3.10+ stdlib only)
+## Run it (zero installs, Python 3.11+ stdlib only)
 
 ```powershell
 cd gst-close-associate

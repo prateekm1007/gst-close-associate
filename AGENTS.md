@@ -8,7 +8,7 @@ destructive-operation controls, mandatory PR/review release process, external
 production gates and supply-chain pinning.
 
 ## Repository & branches
-- `main` is protected: mandatory CI `test (3.10/3.11/3.12)` checks (strict) +
+- `main` is protected: mandatory CI `test (3.11/3.12/3.13)` checks (strict) +
   >=1 independent approving review; `enforce_admins` is ON — there is no
   administrator bypass. Never work directly on `main`, never push/fast-forward
   `main` directly.
