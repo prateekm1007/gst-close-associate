@@ -46,11 +46,18 @@ class QuarantineError(ValueError):
     """Unparseable/ambiguous source format. Caller quarantines; nothing ingested."""
 
 
+_CANON_BY_NORM = {re.sub(r"[^a-z0-9]", "", f): f for f in CANONICAL_FIELDS}
+
+
+def canon_for(norm):
+    return KEY_ALIASES.get(norm) or _CANON_BY_NORM.get(norm)
+
+
 def normalize_row_keys(r):
     out = {}
     for k, v in (r or {}).items():
         norm = re.sub(r"[^a-z0-9]", "", str(k).lower())
-        canon = KEY_ALIASES.get(norm) or (norm if norm in CANONICAL_FIELDS else None)
+        canon = canon_for(norm)
         if canon:
             out[canon] = str(v).strip() if v is not None else ""
     return out
@@ -77,15 +84,38 @@ class CsvAdapter:
     version = PARSER_VERSION
 
     def parse(self, text):
-        rows = []
         rdr = csv.DictReader(io.StringIO(text))
-        if not rdr.fieldnames or "invoice_no" not in [f.strip().lower() for f in rdr.fieldnames if f]:
-            raise QuarantineError("CSV must include an invoice_no header column")
-        for r in rdr:
-            if not r.get("invoice_no"):
+        if not rdr.fieldnames:
+            raise QuarantineError("CSV must include a header row")
+        # canonicalise headers (aliases like "Invoice No"/"Invoice Number" -> invoice_no);
+        # ambiguous duplicate canonical headers are quarantined, never silently merged.
+        canon_headers, seen = [], {}
+        unknown_fields = []
+        for h in rdr.fieldnames:
+            norm = re.sub(r"[^a-z0-9]", "", str(h or "").lower())
+            canon = canon_for(norm)
+            if canon is None:
+                unknown_fields.append(str(h))
+                canon_headers.append(None)
                 continue
-            rows.append({(k or "").strip().lower(): (v or "").strip() for k, v in r.items()})
-        return rows, {"format": "csv", "parser_version": self.version}
+            if canon in seen:
+                raise QuarantineError(f"ambiguous duplicate header mapping to {canon}: {seen[canon]!r} and {h!r}")
+            seen[canon] = h
+            canon_headers.append(canon)
+        if "invoice_no" not in seen:
+            raise QuarantineError("CSV must include an invoice number column (e.g. 'Invoice No')")
+        material = [u for u in unknown_fields if any(t in re.sub(r"[^a-z0-9]", "", u.lower()) for t in ("tax", "amount", "gstin", "value"))]
+        if material:
+            raise QuarantineError(f"unmapped potentially material columns would be discarded: {material}")
+        rows = []
+        for r in rdr:
+            out = {}
+            for raw_h, canon in zip(rdr.fieldnames, canon_headers):
+                if canon:
+                    out[canon] = (r.get(raw_h) or "").strip()
+            if out.get("invoice_no"):
+                rows.append(out)
+        return rows, {"format": "csv", "parser_version": self.version, "unknown_fields": sorted(unknown_fields)}
 
 
 class JsonPortalAdapter:
@@ -108,6 +138,8 @@ class JsonPortalAdapter:
             if meta.get("retPeriod") or meta.get("period") or meta.get("fp"):
                 meta["declared_period"] = meta.get("retPeriod") or meta.get("period") or meta.get("fp")
 
+        unknown_raw = set()
+
         def walk(node, depth=0):
             if depth > 5:
                 return
@@ -115,7 +147,12 @@ class JsonPortalAdapter:
                 dicts = [x for x in node if isinstance(x, dict)]
                 if dicts and any(normalize_row_keys(d).get("invoice_no") for d in dicts[:3]):
                     for d in dicts:
-                        rows.append(normalize_row_keys(d))
+                        canon = normalize_row_keys(d)
+                        for rk in d.keys():
+                            norm = re.sub(r"[^a-z0-9]", "", str(rk).lower())
+                            if not (KEY_ALIASES.get(norm) or norm in CANONICAL_FIELDS):
+                                unknown_raw.add(str(rk))
+                        rows.append(canon)
                 return
             if isinstance(node, dict):
                 for v in node.values():
@@ -124,7 +161,27 @@ class JsonPortalAdapter:
         rows = [r for r in rows if r.get("invoice_no")]
         if not rows:
             raise QuarantineError("no invoice rows found in JSON document (unknown/ambiguous format)")
-        return rows, meta
+        # R6 WS4: duplicate invoice sections with CONFLICTING content are ambiguous -> quarantine;
+        # identical duplicates are deduped (counted in provenance). Unknown material fields are
+        # never silently discarded: they are recorded in meta, and tax/amount-like unknowns quarantine.
+        deduped, seen_keys, dup_count = [], {}, 0
+        for r in rows:
+            k = (r.get("supplier_gstin", ""), r.get("invoice_no", ""), r.get("doc_type", "INV"))
+            sig = json.dumps(r, sort_keys=True)
+            if k in seen_keys:
+                if seen_keys[k] != sig:
+                    raise QuarantineError(f"conflicting duplicate invoice sections for {k}")
+                dup_count += 1
+                continue
+            seen_keys[k] = sig
+            deduped.append(r)
+        meta["duplicates_deduped"] = dup_count
+        meta["raw_top_level_keys"] = sorted(data.keys()) if isinstance(data, dict) else ["<array>"]
+        meta["unknown_fields"] = sorted(unknown_raw)
+        material = [u for u in unknown_raw if any(t in re.sub(r"[^a-z0-9]", "", u.lower()) for t in ("tax", "amount", "value", "gstin"))]
+        if material:
+            raise QuarantineError(f"unmapped potentially material fields would be discarded: {sorted(material)}")
+        return deduped, meta
 
 
 class ExcelAdapter:
@@ -175,44 +232,82 @@ class ExcelAdapter:
             root = ET.fromstring(zf.read(sheet_name))
         except Exception:
             raise QuarantineError("malformed worksheet XML")
-        grid = []
+        # R6 WS2: map cells by their worksheet COORDINATES (r="C5"), never by XML
+        # list position - sparse rows must not shift values into wrong columns.
+        def col_to_idx(letters):
+            n = 0
+            for ch in letters:
+                n = n * 26 + (ord(ch) - 64)
+            return n - 1
+
+        cells_by_coord = {}
+        max_row = 0
         for row_el in root.iter(f"{ns}row"):
-            cells = []
             for c_el in row_el.iter(f"{ns}c"):
+                ref = c_el.get("r") or ""
+                m = re.fullmatch(r"([A-Z]+)([0-9]+)", ref)
+                if not m:
+                    raise QuarantineError(f"malformed cell coordinate: {ref!r}")
+                col_idx = col_to_idx(m.group(1))
+                row_num = int(m.group(2))
+                if col_idx >= self.MAX_COLS:
+                    raise QuarantineError("worksheet exceeds column limit (64)")
+                if row_num > self.MAX_ROWS:
+                    raise QuarantineError("worksheet exceeds row limit (5000)")
+                if (row_num, col_idx) in cells_by_coord:
+                    raise QuarantineError(f"duplicate cell reference {ref}")
                 t = c_el.get("t")
                 v_el = c_el.find(f"{ns}v")
                 is_el = c_el.find(f"{ns}is")
-                if t == "s" and v_el is not None:
+                f_el = c_el.find(f"{ns}f")
+                if t == "s":
+                    if v_el is None:
+                        raise QuarantineError(f"shared-string cell {ref} has no value")
                     try:
                         idx = int(v_el.text)
                     except Exception:
-                        raise QuarantineError("malformed shared-string cell reference")
-                    cells.append(shared[idx] if 0 <= idx < len(shared) else "")
+                        raise QuarantineError(f"malformed shared-string index at {ref}")
+                    if not (0 <= idx < len(shared)):
+                        raise QuarantineError(f"shared-string index out of range at {ref}")
+                    value = shared[idx]
                 elif is_el is not None:
-                    cells.append("".join(x.text or "" for x in is_el.iter(f"{ns}t")))
+                    value = "".join(x.text or "" for x in is_el.iter(f"{ns}t"))
                 elif v_el is not None:
-                    cells.append(v_el.text or "")
+                    value = v_el.text or ""  # cached value (also for formula cells)
+                elif f_el is not None:
+                    raise QuarantineError(f"formula cell {ref} has no cached value - ambiguous")
                 else:
-                    cells.append("")
-            grid.append(cells)
-        if not grid:
+                    value = ""
+                cells_by_coord[(row_num, col_idx)] = value
+                max_row = max(max_row, row_num)
+        if not cells_by_coord:
             raise QuarantineError("worksheet is empty")
-        if len(grid) > self.MAX_ROWS:
-            raise QuarantineError("worksheet exceeds row limit (5000)")
-        if any(len(r) > self.MAX_COLS for r in grid):
-            raise QuarantineError("worksheet exceeds column limit (64)")
-        canon_headers = []
-        for h in grid[0]:
-            norm = re.sub(r"[^a-z0-9]", "", str(h).lower())
-            canon_headers.append(KEY_ALIASES.get(norm) or (norm if norm in CANONICAL_FIELDS else None))
-        if "invoice_no" not in canon_headers:
+        # header row = first row (lowest row number) whose mapped headers include invoice_no
+        rows_present = sorted({rn for rn, _ in cells_by_coord})
+        def canon_of(header):
+            norm = re.sub(r"[^a-z0-9]", "", str(header).lower())
+            return canon_for(norm)
+        header_row = None
+        col_canon = {}
+        for rn in rows_present:
+            cmap = {ci: canon_of(v) for (rnum, ci), v in cells_by_coord.items() if rnum == rn}
+            if "invoice_no" in cmap.values():
+                header_row, col_canon = rn, cmap
+                break
+        if header_row is None:
             raise QuarantineError("Excel header row must include an invoice number column")
+        # duplicate canonical headers are ambiguous
+        seen_canon = [c for c in col_canon.values() if c]
+        if len(seen_canon) != len(set(seen_canon)):
+            raise QuarantineError("duplicate canonical headers after alias mapping")
         rows = []
-        for cells in grid[1:]:
+        for rn in rows_present:
+            if rn <= header_row:
+                continue
             r = {}
-            for i, canon in enumerate(canon_headers):
-                if canon and i < len(cells):
-                    r[canon] = str(cells[i]).strip()
+            for (rnum, ci), v in cells_by_coord.items():
+                if rnum == rn and col_canon.get(ci):
+                    r[col_canon[ci]] = str(v).strip()
             if r.get("invoice_no"):
                 rows.append(r)
         return rows, {"format": "excel", "parser_version": self.version}

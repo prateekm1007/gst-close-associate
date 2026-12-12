@@ -1,5 +1,7 @@
 # R5 Report — Unified eligibility, backup/config unification, genuine import boundary
 
+> **Errata (added in R6):** test-count lineage corrected — **78** = pre-R4 baseline, **87** = R4 final total, **102** = R5 final total. Any earlier wording implying 78 was the R4-final count is superseded by this note. See `AUDIT_R5.md`.
+
 ## 1. Exact base and final SHAs
 - Base: `0fa103926b5d7d534c7af606331cf63ed344a7b8` (verified `main` HEAD via `ls-remote` before branching — main had **not** advanced beyond R4; clean tree; branch `r5` from that SHA; no history rewritten). Baseline at branch point: 78 R4 tests green in CI (runs 48968409751/48932477188-era evidence in R4_REPORT; local reproduction of the R4 suite completed OK before R5 edits).
 - Final: HEAD of `r5` at delivery; `main` fast-forwarded after CI green.

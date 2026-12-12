@@ -222,8 +222,22 @@ def run_synthetic(out_path=None, workdir=None):
                                   len(scenarios), totals["minutes"], totals["ext_correct"], totals["ext_total"],
                                   totals["completed"], len(scenarios), totals["failures"], totals["recoveries"],
                                   totals["seconds"])
+        # R6 WS7: aggregates from explicit timing events (per-scenario measured fields),
+        # never from the audit-gap proxy.
+        _staff_secs = sum(s["measured_staff_active_seconds"] for s in scenarios)
+        _ca_secs = sum(s["measured_ca_review_seconds"] for s in scenarios)
+        _wait_secs = sum(s["client_wait_seconds"] for s in scenarios)
+        metrics.update({
+            "measured_staff_active_seconds_total": _staff_secs,
+            "measured_ca_review_seconds_total": _ca_secs,
+            "measured_client_wait_seconds_total": _wait_secs,
+            "avg_measured_ca_review_minutes_per_client_period": round((_ca_secs / 60.0) / len(scenarios), 3) if scenarios else 0,
+        })
+        metrics["avg_reviewer_minutes_per_client_period"] = metrics["avg_measured_ca_review_minutes_per_client_period"]
         report = {"dataset_label": DATASET_LABEL, "phase7_complete": False,
-                  "reviewer_minutes_basis": "measured via audit-trail gaps capped at 30 min/action gap (R3); legacy fixed counters no longer increment",
+                  "estimated_time_saved": None,
+                  "timing_basis": "explicit staff_work/ca_review timing events (measured active seconds) + client_wait from awaiting_client intervals; audit-gap proxy reported separately, never as measured time",
+                  "reviewer_minutes_basis": "audit-gap proxy only (reviewer_minutes_measured in server metrics); pilot aggregates below use explicit timing events",
                   "note": "Synthetic harness measurements only. Phase 7 requires >=50 authorised real client-periods over two cycles; not run.",
                   "scenarios": scenarios, "aggregate": metrics,
                   "totals": {k: totals[k] for k in ("tp", "fp", "fn", "interventions", "minutes", "completed", "failures", "recoveries")}}

@@ -24,11 +24,11 @@ jobs:
       - name: Install optional crypto dependency (encrypted backups)
         run: pip install -r requirements.txt
       - name: Byte-compile all sources
-        run: python -m compileall -q server.py gst_engine.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
+        run: python -m compileall -q server.py gst_engine.py gst_import.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
       - name: Static analysis (undefined names / syntax)
         run: |
           pip install ruff
-          ruff check --select F821,F822,E9 server.py gst_engine.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
+          ruff check --select F821,F822,E9 server.py gst_engine.py gst_import.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
       - name: Dependency security scan
         run: |
           pip install pip-audit

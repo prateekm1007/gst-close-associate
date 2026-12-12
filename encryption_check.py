@@ -14,14 +14,24 @@ import argparse, json, os, sys
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--db-path", default=None, help="actual configured SQLite DB path (GST_DB_PATH) to verify, incl. WAL/SHM siblings")
-    ap.add_argument("--evidence-dir", default=None, help="evidence storage dir (GST_DATA_DIR/evidence) to verify")
-    ap.add_argument("--temp-dir", default=None, help="temp processing dir to verify (default: system temp)")
-    ap.add_argument("--backup-dir", default=None)
+    ap.add_argument("--data-dir", default=None, help="default: GST_DATA_DIR or <repo>/data")
+    ap.add_argument("--db-path", default=None, help="default: GST_DB_PATH or <repo>/gst.db (incl. WAL/SHM siblings)")
+    ap.add_argument("--evidence-dir", default=None, help="default: <data-dir>/evidence")
+    ap.add_argument("--temp-dir", default=None, help="default: system temp")
+    ap.add_argument("--backup-dir", default=None, help="default: <repo>/backups")
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--encrypted-root", default=os.environ.get("GST_ENCRYPTED_ROOT", ""))
     args = ap.parse_args()
+    # R6 WS8: resolve the COMPLETE path set from shared app configuration when
+    # args are omitted - omitting a path can never shrink the checklist.
+    repo = os.path.dirname(os.path.abspath(__file__))
+    args.data_dir = args.data_dir or os.environ.get("GST_DATA_DIR") or os.path.join(repo, "data")
+    args.db_path = args.db_path or os.environ.get("GST_DB_PATH") or os.path.join(repo, "gst.db")
+    args.evidence_dir = args.evidence_dir or os.path.join(args.data_dir, "evidence")
+    args.backup_dir = args.backup_dir or os.path.join(repo, "backups")
+    if not args.key_file:
+        print(json.dumps({"encryption_gate": "FAIL", "failures": ["no key file specified - key location must be verified"]}, indent=2))
+        return 1
 
     def under(path, root):
         # R3: resolve symlinks/junctions before containment checks (a symlinked

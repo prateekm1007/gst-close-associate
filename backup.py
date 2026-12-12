@@ -9,7 +9,7 @@ PBKDF2-HMAC-SHA256 (600k iterations, per-backup random salt stored in header).
 directory. Without a key the backup is plaintext and the manifest says so -
 never treat a plaintext backup as protected.
 """
-import argparse, hashlib, json, os, sqlite3, sys
+import argparse, hashlib, json, os, sqlite3, sys, uuid
 from datetime import datetime
 
 MAGIC = b"GSTENC1\n"
@@ -36,7 +36,7 @@ def _aesgcm():
 
 
 def _snapshot_bytes(db_path):
-    tmp = db_path + ".snapshot-tmp"
+    tmp = f"{db_path}.snapshot-{uuid.uuid4().hex}.tmp"  # unique per backup: concurrent backups cannot race on one temp name
     try:
         src = sqlite3.connect(db_path)
         dst = sqlite3.connect(tmp)
@@ -72,7 +72,7 @@ def do_backup(args):
         raise SystemExit("encrypted backup required: pass --key-file or --passphrase (plaintext only via explicit --allow-plaintext for local dev)")
     data = _snapshot_bytes(args.db)
     os.makedirs(args.out, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
     salt = os.urandom(16)
     key = _key(args, salt)
     manifest = {"created_at": datetime.now().isoformat(), "source_db": resolved_db_path(args.db)}
