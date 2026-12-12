@@ -68,8 +68,10 @@ jobs:
           python - <<'PY'
           import json, os
           def strip(o):
+              # volatile duration-derived fields (seconds + derived minutes) vary run to run;
+              # structural/count/precision fields must match exactly
               if isinstance(o, dict):
-                  return {k: strip(v) for k, v in o.items() if "seconds" not in k}
+                  return {k: strip(v) for k, v in o.items() if "seconds" not in k and "minutes" not in k}
               if isinstance(o, list):
                   return [strip(x) for x in o]
               return o
