@@ -64,7 +64,7 @@ jobs:
               assert needle in low, f"governance docs missing R10 topic: {needle}"
           assert "24 months" not in gov.split("72 months")[0][-200:], "stale 24-month retention claim near retention text"
           ci = read(".github/workflows/ci.yml")
-          uses = re.findall(r"uses:\s*(\S+)", ci)
+          uses = re.findall(r"(?m)^\s*-\s+uses:\s*(\S+)", ci)
           assert uses and all(re.search(r"@[0-9a-f]{40}$", u) for u in uses), f"actions not SHA-pinned: {uses}"
           assert "-W error::ResourceWarning" in ci, "warnings-as-errors test command missing"
           dep = read(".github/dependabot.yml")
