@@ -1,0 +1,3 @@
+# Server core: Python 3.10+ stdlib only.
+# Optional, only for AES-256-GCM encrypted backups (backup.py --passphrase/--key-file):
+cryptography>=42

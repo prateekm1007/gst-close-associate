@@ -145,5 +145,22 @@ class TestWorkflow(unittest.TestCase):
         self.assertNotIn("\n=2+5", body)
 
 
+    def test_i_duplicate_books_rows_single_exception_row_per_fingerprint(self):
+        # R2 harness-caught bug: duplicate purchase rows raised two exceptions with the
+        # same fingerprint; clearing later only cleared one twin, leaving a phantom open.
+        with open(os.path.join(os.path.dirname(__file__), "..", "sample_data", "purchase_register.csv")) as f:
+            books = f.read()
+        with open(os.path.join(os.path.dirname(__file__), "..", "sample_data", "gstr2b.csv")) as f:
+            portal = f.read()
+        job = "job-cl-northwind-2026-11"
+        self.ca.call("POST", f"/api/jobs/{job}/upload", {"kind": "books", "filename": "b.csv", "content_text": books})
+        self.ca.call("POST", f"/api/jobs/{job}/upload", {"kind": "gstr2b", "filename": "p.csv", "content_text": portal})
+        _, d = self.ca.call("GET", f"/api/jobs/{job}")
+        fps = [e["fingerprint"] for e in d["exceptions"]]
+        self.assertEqual(len(fps), len(set(fps)), f"duplicate fingerprint rows: {fps}")
+        missing_si001 = [e for e in d["exceptions"] if e["type"] == "MISSING_IN_2B" and e["invoice_no"] == "SI-001"]
+        self.assertTrue(all(e["status"] == "cleared" for e in missing_si001))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,11 +21,19 @@ function showApp() { $("loginCard").style.display = "none"; $("appMain").style.d
 async function login(ev) {
   ev.preventDefault();
   try {
-    const r = await fetch("/api/auth/login", {method: "POST", credentials: "same-origin",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({email: $("loginEmail").value, password: $("loginPw").value})});
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || "login failed");
+    const attempt = async (totp) => {
+      const r = await fetch("/api/auth/login", {method: "POST", credentials: "same-origin",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({email: $("loginEmail").value, password: $("loginPw").value, ...(totp ? {totp} : {})})});
+      return [r.ok, await r.json().catch(() => ({}))];
+    };
+    let [ok, data] = await attempt(null);
+    if (data.mfa_required) {
+      const code = prompt("Enter your MFA authenticator code:");
+      if (!code) return;
+      [ok, data] = await attempt(code);
+    }
+    if (!ok) throw new Error(data.error || "login failed");
     CSRF = data.csrf_token; ME = data.user;
     showApp(); await loadAll();
     notice(`Logged in as <b>${data.user.name}</b> (${data.user.role}) at ${data.firm.name}. Firm identity is resolved by the server from your session.`);
@@ -132,6 +140,13 @@ async function act(action, body) {
     if (r.package_hash) msg += `<br>Approval bound to package hash <code>${r.package_hash.slice(0, 16)}…</code>`;
     if (r.acknowledgement) msg += `<br>Filing acknowledgement recorded: <b>${r.acknowledgement}</b> (recording ≠ portal submission claim)`;
     notice(msg); await loadAll();
+  } catch (e) { notice(e.message, true); }
+}
+async function processQueue() {
+  try {
+    const r = await api("POST", "/api/comms/process-queue", {limit: 10});
+    notice(`Queue processed: ${r.delivered} delivered, ${r.dead_lettered} dead-lettered, ${r.skipped_no_provider} skipped (no provider configured - messages remain queued, not sent).`);
+    await loadAll();
   } catch (e) { notice(e.message, true); }
 }
 async function clientReply() {

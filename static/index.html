@@ -47,6 +47,7 @@
         <button class="accent" onclick="clientReply()">Simulate client reply &amp; resume</button>
         <button class="secondary" onclick="act('run-reconciliation',{})">Re-run reconciliation</button>
         <button class="secondary" onclick="act('retry-reconciliation',{})">Retry / recover</button>
+        <button class="secondary" onclick="processQueue()">Deliver queued messages</button>
       </div>
       <div class="actions">
         <label style="color:var(--muted)">Upload purchase register CSV <input type="file" accept=".csv" onchange="uploadFile(this,'books')"></label>

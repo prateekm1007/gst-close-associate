@@ -20,6 +20,11 @@ TOLERANCE = Decimal("1.00")  # per-head monetary tolerance (Rs), configurable pe
 
 GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
 
+# Versioned rule set (Rule 6): every summary stamps the rules that produced it,
+# so a future statutory change is a new version, never a silent edit.
+RULE_SET_VERSION = "GST-RULES-2026.1"
+RULE_SET_EFFECTIVE = "2026-04-01"
+
 DOC_INV, DOC_CN, DOC_DN = "INV", "CN", "DN"
 IMS_STATES = ("accepted", "rejected", "pending", "no_action")
 ITC_CATEGORIES = ("available", "unavailable", "reversal", "rejected")
@@ -85,6 +90,15 @@ def validate_gstin(gstin):
     if gstin_checksum_digit(g[:14]) != g[14]:
         return False, "GSTIN checksum digit mismatch (format/checksum validity does not prove active registration)"
     return True, ""
+
+
+def gstin_registration_status(gstin):
+    """Explicitly separates format validity from registration status.
+    Offline checks can NEVER prove a GSTIN is actively registered."""
+    ok, _ = validate_gstin(gstin)
+    return {"gstin": (gstin or "").strip().upper(), "format_valid": ok,
+            "registration_status": "unknown_offline_check_only",
+            "note": "Format/checksum validity does not prove active registration; verify on the GST portal before reliance."}
 
 
 def normalize_invoice_no(no):
@@ -457,6 +471,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         "potential_eligibility": {k: str(q(v)) for k, v in buckets.items()},
         "itc_at_risk": str(q(book_reported - eligible - buckets["import_itc"] - buckets["isd_itc"])),
         "ca_approved_itc": None,
+        "rule_set_version": RULE_SET_VERSION, "rule_set_effective": RULE_SET_EFFECTIVE,
     }
     summary["match_rate"] = round(100.0 * summary["matched"] / summary["books_count"], 1) if books else 100.0
     return results, exceptions, summary

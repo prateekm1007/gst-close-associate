@@ -1,38 +1,111 @@
-"""Consistent SQLite backup with a SHA-256 manifest.
+"""Consistent SQLite backup, optionally AES-256-GCM encrypted (R2 Rule 3).
 
-Usage: python backup.py [--db gst.db] [--out backups]
-Restore: stop the server, copy the chosen backup over the DB file, restart.
-Store backups on encrypted media (encryption at rest is a deployment control;
-this script does not encrypt the copy itself - see AUDIT_R1.md limitations).
+  python backup.py [--db gst.db] [--out backups] [--key-file KEY] [--passphrase PW]
+  python backup.py --decrypt backup.db.enc --out restored.db [--key-file KEY] [--passphrase PW]
+
+Key from --passphrase (or GST_BACKUP_PASSPHRASE env) is stretched with
+PBKDF2-HMAC-SHA256 (600k iterations, per-backup random salt stored in header).
+--key-file must contain exactly 32 raw bytes and MUST live outside the data
+directory. Without a key the backup is plaintext and the manifest says so -
+never treat a plaintext backup as protected.
 """
-import argparse, hashlib, json, os, sqlite3
+import argparse, hashlib, json, os, sqlite3, sys
 from datetime import datetime
+
+MAGIC = b"GSTENC1\n"
+
+
+def _key(args, salt):
+    if args.key_file:
+        raw = open(args.key_file, "rb").read()
+        if len(raw) != 32:
+            raise SystemExit("key file must contain exactly 32 raw bytes")
+        return raw
+    pw = args.passphrase or os.environ.get("GST_BACKUP_PASSPHRASE", "")
+    if not pw:
+        return None
+    return hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 600_000, dklen=32)
+
+
+def _aesgcm():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return AESGCM
+    except ImportError:
+        raise SystemExit("cryptography package required for encryption: pip install cryptography")
+
+
+def _snapshot_bytes(db_path):
+    tmp = db_path + ".snapshot-tmp"
+    src = sqlite3.connect(db_path)
+    dst = sqlite3.connect(tmp)
+    with dst:
+        src.backup(dst)
+    dst.close(); src.close()
+    data = open(tmp, "rb").read()
+    os.remove(tmp)
+    return data
+
+
+def do_backup(args):
+    data = _snapshot_bytes(args.db)
+    os.makedirs(args.out, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    salt = os.urandom(16)
+    key = _key(args, salt)
+    manifest = {"created_at": datetime.now().isoformat(), "source_db": os.path.abspath(args.db)}
+    if key:
+        nonce = os.urandom(12)
+        ct = _aesgcm()(key).encrypt(nonce, data, MAGIC)
+        payload = MAGIC + salt + nonce + ct
+        dest = os.path.join(args.out, f"gst-{stamp}.db.enc")
+        manifest.update({"file": os.path.basename(dest), "encrypted": True, "kdf": "PBKDF2-HMAC-SHA256/600k" if not args.key_file else "raw-key-file",
+                         "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()})
+    else:
+        dest = os.path.join(args.out, f"gst-{stamp}.db")
+        payload = data
+        manifest.update({"file": os.path.basename(dest), "encrypted": False,
+                         "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                         "warning": "PLAINTEXT backup - do not store without volume encryption"})
+    open(dest, "wb").write(payload)
+    mpath = dest + ".manifest.json"
+    with open(mpath, "w") as f:
+        json.dump(manifest, f, indent=2)
+    print(f"backup: {dest} encrypted={manifest['encrypted']} sha256={manifest['sha256'][:16]}...")
+    print(f"manifest: {mpath}")
+    if manifest["encrypted"]:
+        print("restore: python backup.py --decrypt <file> --out restored.db [--key-file KEY | --passphrase PW]")
+
+
+def do_decrypt(args):
+    raw = open(args.decrypt, "rb").read()
+    if not raw.startswith(MAGIC):
+        raise SystemExit("input is not an encrypted GST backup (bad magic)")
+    off = len(MAGIC)
+    salt, nonce, ct = raw[off:off + 16], raw[off + 16:off + 28], raw[off + 28:]
+    key = _key(args, salt)
+    if not key:
+        raise SystemExit("decryption key required (--key-file or --passphrase/GST_BACKUP_PASSPHRASE)")
+    try:
+        data = _aesgcm()(key).decrypt(nonce, ct, MAGIC)
+    except Exception:
+        raise SystemExit("decryption FAILED (wrong key or corrupted backup) - no output written")
+    open(args.out, "wb").write(data)
+    print(f"decrypted: {args.out} ({len(data)} bytes sha256={hashlib.sha256(data).hexdigest()[:16]}...)")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "gst.db"))
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups"))
+    ap.add_argument("--key-file", default=None)
+    ap.add_argument("--passphrase", default=None)
+    ap.add_argument("--decrypt", default=None, help="encrypted backup file to decrypt")
     args = ap.parse_args()
-    os.makedirs(args.out, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    dest = os.path.join(args.out, f"gst-{stamp}.db")
-    src = sqlite3.connect(args.db)
-    dst = sqlite3.connect(dest)
-    with dst:
-        src.backup(dst)
-    dst.close(); src.close()
-    data = open(dest, "rb").read()
-    manifest = {"file": os.path.basename(dest), "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "created_at": datetime.now().isoformat(),
-                "source_db": os.path.abspath(args.db)}
-    mpath = dest + ".manifest.json"
-    with open(mpath, "w") as f:
-        json.dump(manifest, f, indent=2)
-    print(f"backup: {dest} ({len(data)} bytes sha256={manifest['sha256'][:16]}...)")
-    print(f"manifest: {mpath}")
-    print("restore: stop server, verify sha256 against manifest, copy backup over gst.db, start server")
+    if args.decrypt:
+        do_decrypt(args)
+    else:
+        do_backup(args)
 
 
 if __name__ == "__main__":

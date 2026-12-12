@@ -17,6 +17,18 @@ python server.py --port 8000
 # open http://127.0.0.1:8000
 ```
 
+R2 additions: central workflow-transition validator (`apply_transition`, all
+status changes routed through it), TOTP MFA + password reset + persistent
+login throttling + session revocation, AES-256-GCM encrypted backups
+(`backup.py --passphrase/--key-file`, needs `pip install cryptography`),
+audit hash checkpoints (`audit_verify.py`, retained outside the DB dir),
+provider-independent communications (consent gate, signed delivery queue with
+dead-lettering, HMAC inbound webhook), and a synthetic pilot harness
+(`python pilot_harness.py` — metrics are labelled SYNTHETIC, not customer data).
+At-rest gate: see `deploy/ENCRYPTION.md`; run `encryption_check.py` in
+deployment acceptance. **Do not accept real client data until that gate passes
+on the target host.**
+
 Login (real password auth, server-side sessions — R1 Phase 4; the old header picker is gone):
 
 | User | Password | Role | Firm / access |
@@ -36,7 +48,7 @@ Backups: `python backup.py` (consistent SQLite copy + SHA-256 manifest in `backu
 ## Verify
 
 ```powershell
-python -m unittest discover -s tests -v   # 10 tests: engine + API gates
+python -m unittest discover -s tests -v   # 57 tests: engine, auth, workflow, comms, encryption, E2E, pilot metrics
 ```
 
 Tests prove the load-bearing claims, not just the happy path: tenant isolation

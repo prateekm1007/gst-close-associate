@@ -11,7 +11,18 @@ Demo users (seeded, change before any real deployment):
   staff@sharmaca.in / Staff@12345 (staff; assigned Acme + Verde only)
   ca@patelassociates.in / PatelCA@123 (CA, Patel Associates)
 """
-import argparse, csv, hashlib, io, json, os, re, secrets, sqlite3, sys, uuid
+import argparse, base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, ssl, struct, sys, time, urllib.error, urllib.request, uuid
+
+# Provider-independent communications config (Rule 7). Empty URL/secret means
+# "no provider configured": messages stay queued, honestly undelivered.
+PROVIDER_URLS = {"whatsapp": os.environ.get("GST_WHATSAPP_WEBHOOK_URL", ""),
+                 "email": os.environ.get("GST_EMAIL_WEBHOOK_URL", "")}
+PROVIDER_SECRET = os.environ.get("GST_PROVIDER_SECRET", "")
+WEBHOOK_SECRET = os.environ.get("GST_WEBHOOK_SECRET", "")
+COMMS_MAX_ATTEMPTS = 3
+ATTACHMENT_ALLOWLIST = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg", ".csv": "text/csv", ".txt": "text/plain"}
+ATTACHMENT_MAX_BYTES = 5_000_000
 from datetime import date, datetime, timedelta, timezone
 
 
@@ -29,6 +40,12 @@ DB_PATH = os.path.join(ROOT, "gst.db")
 PERIOD = "2026-11"
 MAX_UPLOAD_BYTES = 2_000_000
 SESSION_TTL_HOURS = 12
+SESSION_IDLE_HOURS = 4
+RESET_TOKEN_TTL_MINUTES = 30
+LOGIN_MAX_FAILS_PER_WINDOW = 10
+LOGIN_WINDOW_MINUTES = 15
+RESET_TOKEN_EXPOSED_FOR_TESTS = False  # demo/test harness only; NEVER enable in production
+RULE_SET_NOTE = "see deploy/ENCRYPTION.md for at-rest strategy"
 HARD_BLOCKERS = {"INVALID_GSTIN", "INVALID_RECIPIENT_GSTIN", "RECIPIENT_MISMATCH",
                  "DUPLICATE_INVOICE", "DUPLICATE_CROSS_PERIOD", "IMS_REJECTED"}
 DEMO_PASSWORDS = {"ca@sharmaca.in": "SharmaCA@123", "staff@sharmaca.in": "Staff@12345",
@@ -36,17 +53,47 @@ DEMO_PASSWORDS = {"ca@sharmaca.in": "SharmaCA@123", "staff@sharmaca.in": "Staff@
 
 # legal workflow transitions
 TRANSITIONS = {
-    "documents_requested": {"documents_received", "awaiting_client"},
+    "documents_requested": {"documents_received", "awaiting_client", "exceptions_open", "awaiting_review"},
     "documents_received": {"reconciled", "exceptions_open", "awaiting_client", "awaiting_review"},
-    "reconciled": {"exceptions_open", "awaiting_review"},
-    "exceptions_open": {"awaiting_client", "awaiting_review", "reconciled"},
+    "reconciled": {"exceptions_open", "awaiting_review", "approved"},
+    "exceptions_open": {"awaiting_client", "awaiting_review", "reconciled", "approved"},
     "awaiting_client": {"documents_received", "reconciled", "exceptions_open", "awaiting_review", "awaiting_verification"},
-    "awaiting_verification": {"exceptions_open", "awaiting_review", "reconciled"},
+    "awaiting_verification": {"exceptions_open", "awaiting_review", "reconciled", "approved"},
     "awaiting_review": {"approved", "exceptions_open"},
     "approved": {"filed", "awaiting_review", "exceptions_open"},
     "filed": {"closed"},
     "closed": set(),
 }
+
+
+class TransitionError(ValueError):
+    pass
+
+
+def apply_transition(c, firm_id, job_id, to_status, actor, action):
+    """R2/D-19: the ONLY way job status changes. Central validator: checks the
+    (from,to) edge, updates, and audits every transition. Same-state is an
+    idempotent no-op (returns False). Illegal edges raise TransitionError."""
+    row = c.execute("SELECT status FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
+    if not row:
+        raise TransitionError("job not found")
+    cur = row["status"]
+    if cur == to_status:
+        return False
+    if to_status not in TRANSITIONS.get(cur, set()):
+        raise TransitionError(f"illegal transition {cur} -> {to_status}")
+    c.execute("UPDATE jobs SET status=? WHERE id=?", (to_status, job_id))
+    audit(c, firm_id, job_id, actor, "status_transition", f"{cur}->{to_status} via {action}")
+    return True
+
+
+def try_transition(c, firm_id, job_id, to_status, actor, action):
+    """Computed-status helper (reconciliation/request paths): illegal edges
+    leave the job where it is instead of raising into the request path."""
+    try:
+        return apply_transition(c, firm_id, job_id, to_status, actor, action)
+    except TransitionError:
+        return False
 OPEN_EXC = "('open','awaiting_verification')"
 
 
@@ -73,10 +120,52 @@ def sha256_hex(s):
     return hashlib.sha256(s.encode() if isinstance(s, str) else s).hexdigest()
 
 
+def _totp_code(secret_b32, counter):
+    """RFC 4226/6238 TOTP (SHA-1, 6 digits, 30s step). Stdlib only."""
+    key = base64.b32decode(secret_b32.upper() + "=" * (-len(secret_b32) % 8))
+    msg = struct.pack(">Q", counter)
+    digest = hmac.new(key, msg, hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{value % 1_000_000:06d}"
+
+
+def totp_verify(secret_b32, code, last_counter=0, now=None):
+    """Returns accepted counter or None. Window +/-1 step; replay of an accepted
+    counter (or older) is rejected via mfa_last_counter."""
+    code = str(code or "").strip()
+    if not code.isdigit() or len(code) != 6 or not secret_b32:
+        return None
+    counter = int((now or time.time()) // 30)
+    for cand in (counter - 1, counter, counter + 1):
+        if cand > last_counter and secrets.compare_digest(_totp_code(secret_b32, cand), code):
+            return cand
+    return None
+
+
+def verify_chain_detailed(c):
+    """Recompute the audit hash chain. Detects altered rows (entry_hash),
+    deletion/reordering (prev_hash links). Returns dict with head/count."""
+    prev, count, last_id = "", 0, 0
+    for r in c.execute("SELECT * FROM audit_log ORDER BY id ASC"):
+        expect = sha256_hex(f"{prev}|{r['firm_id']}|{r['job_id']}|{r['actor']}|{r['action']}|{r['detail']}|{r['created_at']}")
+        if r["entry_hash"] and expect != r["entry_hash"]:
+            return {"ok": False, "reason": f"entry {r['id']} hash mismatch (altered?)", "upto_id": last_id, "head_hash": prev, "count": count}
+        if (r["prev_hash"] or "") != prev:
+            return {"ok": False, "reason": f"entry {r['id']} prev_hash mismatch (deleted/reordered?)", "upto_id": last_id, "head_hash": prev, "count": count}
+        prev = r["entry_hash"] or expect
+        count += 1
+        last_id = r["id"]
+    return {"ok": True, "reason": "", "upto_id": last_id, "head_hash": prev, "count": count}
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS firms(id TEXT PRIMARY KEY, name TEXT, plan TEXT, client_limit INT);
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, firm_id TEXT, email TEXT UNIQUE, name TEXT, role TEXT, password_hash TEXT);
-CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, firm_id TEXT, csrf_token TEXT, created_at TEXT, expires_at TEXT);
+CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, firm_id TEXT, csrf_token TEXT, created_at TEXT, expires_at TEXT, last_seen_at TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS login_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, success INT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS password_resets(token_hash TEXT PRIMARY KEY, user_id TEXT, expires_at TEXT, used_at TEXT DEFAULT '', created_at TEXT);
+CREATE TABLE IF NOT EXISTS audit_checkpoints(id TEXT PRIMARY KEY, upto_audit_id INT, head_hash TEXT, entry_count INT, checkpoint_hash TEXT, created_by TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS user_clients(user_id TEXT, client_id TEXT, PRIMARY KEY(user_id, client_id));
 CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, firm_id TEXT, name TEXT, gstin TEXT, state_code TEXT,
   contact_name TEXT, contact_email TEXT, contact_phone TEXT, active INT DEFAULT 1, is_qrmp INT DEFAULT 0, created_at TEXT);
@@ -113,12 +202,15 @@ CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoin
 
 # columns added by R1 to pre-existing demo DBs (fresh DBs get them from SCHEMA)
 MIGRATIONS = {
-    "users": [("password_hash", "TEXT")],
-    "clients": [("is_qrmp", "INT DEFAULT 0")],
+    "users": [("password_hash", "TEXT"), ("mfa_secret", "TEXT DEFAULT ''"), ("mfa_enabled", "INT DEFAULT 0"),
+              ("mfa_pending_secret", "TEXT DEFAULT ''"), ("mfa_last_counter", "INT DEFAULT 0")],
+    "sessions": [("last_seen_at", "TEXT DEFAULT ''")],
+    "clients": [("is_qrmp", "INT DEFAULT 0"), ("whatsapp_opt_in", "INT DEFAULT 0"), ("contact_verified", "INT DEFAULT 0")],
     "jobs": [("data_hash", "TEXT"), ("attempt_count", "INT DEFAULT 0"), ("last_error", "TEXT")],
     "documents": [("version_no", "INT DEFAULT 1")],
     "exceptions": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence_ref", "TEXT DEFAULT ''"), ("updated_at", "TEXT")],
-    "communications": [("event_id", "TEXT DEFAULT ''")],
+    "communications": [("event_id", "TEXT DEFAULT ''"), ("attempts", "INT DEFAULT 0"), ("last_error", "TEXT DEFAULT ''"),
+                       ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'")],
     "audit_log": [("prev_hash", "TEXT DEFAULT ''"), ("entry_hash", "TEXT DEFAULT ''")],
     "invoices": [("cess", "TEXT DEFAULT '0'"), ("doc_type", "TEXT DEFAULT 'INV'"), ("ims_status", "TEXT DEFAULT ''"),
                  ("itc_category", "TEXT DEFAULT ''"), ("place_of_supply", "TEXT DEFAULT ''"),
@@ -167,13 +259,7 @@ def audit(c, firm_id, job_id, actor, action, detail=""):
 
 
 def verify_chain(c):
-    prev, ok = "", True
-    for r in c.execute("SELECT * FROM audit_log ORDER BY id ASC"):
-        expect = sha256_hex(f"{prev}|{r['firm_id']}|{r['job_id']}|{r['actor']}|{r['action']}|{r['detail']}|{r['created_at']}")
-        if r["entry_hash"] and expect != r["entry_hash"]:
-            ok = False
-        prev = r["entry_hash"] or prev
-    return ok
+    return verify_chain_detailed(c)["ok"]
 
 
 def due_date_for(period, is_qrmp=False):
@@ -203,7 +289,8 @@ def seed_demo(c):
              ("u-sharma-staff", "firm-sharma", "staff@sharmaca.in", "Priya Nair (Staff)", "staff"),
              ("u-patel-ca", "firm-patel", "ca@patelassociates.in", "A. Patel, FCA (Reviewer)", "ca")]
     for uid, fid, email, name, role in users:
-        c.execute("INSERT INTO users VALUES(?,?,?,?,?,?)", (uid, fid, email, name, role, hash_password(DEMO_PASSWORDS[email])))
+        c.execute("INSERT INTO users(id,firm_id,email,name,role,password_hash) VALUES(?,?,?,?,?,?)",
+                  (uid, fid, email, name, role, hash_password(DEMO_PASSWORDS[email])))
     clients = [
         ("cl-acme", "firm-sharma", "Acme Retail Pvt Ltd", legal_gstin("27AABCA7788B1Z"), "27",
          "Rohan Mehta", "accounts@acmeretail.example", "+91 98200 11111", 0),
@@ -214,8 +301,11 @@ def seed_demo(c):
         ("cl-patel1", "firm-patel", "Patel Client Traders", legal_gstin("27AABCP9900E1Z"), "27",
          "Imran Sheikh", "imran@patelclient.example", "+91 98111 44444", 0),
     ]
-    c.executemany("INSERT INTO clients(id,firm_id,name,gstin,state_code,contact_name,contact_email,contact_phone,is_qrmp,created_at)"
-                  " VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))", clients)
+    # Acme has verified contact + WhatsApp opt-in (consent gate demo); others have not.
+    _optin = {"cl-acme": (1, 1)}
+    c.executemany("INSERT INTO clients(id,firm_id,name,gstin,state_code,contact_name,contact_email,contact_phone,is_qrmp,whatsapp_opt_in,contact_verified,created_at)"
+                  " VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+                  [x + _optin.get(x[0], (0, 0)) for x in clients])
     # staff client-level assignments: Acme + Verde only (Northwind is CA-only for staff)
     c.executemany("INSERT INTO user_clients VALUES(?,?)",
                   [("u-sharma-staff", "cl-acme"), ("u-sharma-staff", "cl-verde")])
@@ -299,7 +389,7 @@ def invalidate_approval(c, firm_id, job_id, actor, reason):
         return False
     c.execute("UPDATE approvals SET invalidated_at=datetime('now') WHERE job_id=? AND firm_id=? AND invalidated_at IS NULL",
               (job_id, firm_id))
-    c.execute("UPDATE jobs SET status='awaiting_review' WHERE id=?", (job_id,))
+    try_transition(c, firm_id, job_id, "awaiting_review", actor, "approval_invalidated")
     audit(c, firm_id, job_id, actor, "approval_invalidated", reason)
     return True
 
@@ -339,6 +429,8 @@ def _run_reconciliation(c, firm_id, job_id, actor):
     new_fps = set()
     for e in exceptions:
         fp = fingerprint(e)
+        if fp in new_fps:
+            continue  # duplicate books rows raise identical fingerprints; store one row per fingerprint per run
         new_fps.add(fp)
         if fp in existing:
             ex = existing[fp]
@@ -370,7 +462,8 @@ def _run_reconciliation(c, firm_id, job_id, actor):
         new_status = "exceptions_open"
     else:
         new_status = "awaiting_review"
-    c.execute("UPDATE jobs SET status=?, data_hash=?, last_error=NULL WHERE id=?", (new_status, data_hash, job_id))
+    try_transition(c, firm_id, job_id, new_status, actor, "reconciliation_run")
+    c.execute("UPDATE jobs SET data_hash=?, last_error=NULL WHERE id=?", (data_hash, job_id))
     summary["exceptions"] = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC}", (job_id,)).fetchone()["n"]
     audit(c, firm_id, job_id, actor, "reconciliation_run",
           f"seq={seq} matched={summary['matched']}/{summary['books_count']} blocking={open_blocking} status={new_status}")
@@ -385,6 +478,7 @@ def can_access_client(c, user, client_id):
 
 def job_or_none(c, user, job_id):
     job = c.execute("SELECT j.*, cl.name client_name, cl.state_code, cl.gstin client_gstin, cl.is_qrmp,"
+                    " cl.whatsapp_opt_in, cl.contact_verified,"
                     " cl.contact_email, cl.contact_phone, cl.contact_name FROM jobs j JOIN clients cl ON cl.id=j.client_id"
                     " WHERE j.id=? AND j.firm_id=?", (job_id, user["firm_id"])).fetchone()
     if not job or not can_access_client(c, user, job["client_id"]):
@@ -419,7 +513,7 @@ def job_detail(c, firm_id, job, for_package=False):
         prev = json.loads(c.execute("SELECT summary FROM recon_runs WHERE job_id=? ORDER BY seq DESC LIMIT 1 OFFSET 1", (jid,)).fetchone()["summary"])
         keys = ["book_reported_itc", "portal_reported_itc", "itc_eligible_recommended", "matched", "blocking", "exceptions"]
         changes = {k: {"previous": prev.get(k), "current": cur.get(k)} for k in keys if str(prev.get(k)) != str(cur.get(k))}
-    approval = c.execute("SELECT * FROM approvals WHERE job_id=? ORDER BY created_at DESC LIMIT 1", (jid,)).fetchone()
+    approval = c.execute("SELECT * FROM approvals WHERE job_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (jid,)).fetchone()
     return {
         "id": jid, "client_id": job["client_id"], "client_name": job["client_name"], "period": job["period"],
         "status": job["status"], "due_date": job["due_date"],
@@ -453,13 +547,37 @@ def followup_message(job, exceptions):
     return "\n".join(lines)
 
 
+def _apply_client_response(c, firm_id, job, actor_label, note, evidence_ref, event_id, channel, to_addr, exception_ids=None):
+    """Shared Rule-7 path for client replies (direct API or provider webhook).
+    Records the response + evidence, moves client-owned exceptions to
+    awaiting_verification, resumes the workflow. NEVER resolves anything.
+    Returns count moved. Caller handles commit."""
+    jid = job["id"]
+    invalidate_approval(c, firm_id, jid, actor_label, "client response changed exception states")
+    ids = exception_ids or [r["id"] for r in c.execute(
+        f"SELECT id FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND owner='client'", (jid,))]
+    n = 0
+    for eid in ids:
+        cur = c.execute("UPDATE exceptions SET status='awaiting_verification', evidence_ref=?, resolution_note=?,"
+                        " updated_at=datetime('now') WHERE id=? AND job_id=? AND status='open'",
+                        (evidence_ref, note, eid, jid))
+        n += cur.rowcount
+    c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,created_at)"
+              " VALUES(?,?,?,?,?,?,?,?,?,'in',datetime('now'))",
+              (str(uuid.uuid4()), firm_id, jid, channel, to_addr,
+               f"Client reply {job['period']}", note, "recorded", event_id))
+    blocking = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND blocks_filing=1", (jid,)).fetchone()["n"]
+    newst = "exceptions_open" if blocking else "awaiting_review"
+    try_transition(c, firm_id, jid, newst, "client-coordinator", "client-reply")
+    audit(c, firm_id, jid, "client-coordinator", "client_reply_recorded_awaiting_verification",
+          f"evidence_ref={evidence_ref or 'NONE'} items={n} via={channel}")
+    return n
+
+
 def csv_cell(v):
     """Neutralise spreadsheet formula injection in exports (D-29)."""
     s = "" if v is None else str(v)
     return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
-
-
-_login_failures = {}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -500,12 +618,28 @@ class Handler(BaseHTTPRequestHandler):
         sess = c.execute("SELECT * FROM sessions WHERE token_hash=?", (sha256_hex(token),)).fetchone()
         if not sess:
             return None, None
-        if sess["expires_at"] < utcnow().strftime("%Y-%m-%d %H:%M:%S"):
+        now_s = utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        if sess["expires_at"] < now_s:
             c.execute("DELETE FROM sessions WHERE token_hash=?", (sess["token_hash"],))
             c.commit()
             return None, None
+        # idle expiry (4h): last_seen falls back to created_at for pre-R2 sessions
+        seen = sess["last_seen_at"] or sess["created_at"] or now_s
+        try:
+            seen_dt = datetime.strptime(seen[:19], "%Y-%m-%d %H:%M:%S")
+            if (utcnow() - seen_dt).total_seconds() > SESSION_IDLE_HOURS * 3600:
+                c.execute("DELETE FROM sessions WHERE token_hash=?", (sess["token_hash"],))
+                c.commit()
+                return None, None
+        except Exception:
+            pass
+        c.execute("UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (now_s, sess["token_hash"]))
         user = c.execute("SELECT * FROM users WHERE id=?", (sess["user_id"],)).fetchone()
         return user, sess
+
+    def cookie_flags(self):
+        secure = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+        return f"HttpOnly; SameSite=Strict; Path=/{secure}"
 
     def require_csrf(self, sess):
         tok = self.headers.get("X-CSRF-Token", "")
@@ -602,6 +736,11 @@ class Handler(BaseHTTPRequestHandler):
                     "match_rate": round(100.0 * matched / total_inv, 1) if total_inv else None,
                     "interventions_per_client": round((jobs["hi"] or 0) / jobs["n"], 2) if jobs["n"] else 0,
                 })
+            if parts == ["api", "admin", "audit-checkpoints"]:
+                if user["role"] != "ca":
+                    return self.send_json({"error": "CA only"}, 403)
+                rows = [dict(r) for r in c.execute("SELECT * FROM audit_checkpoints ORDER BY created_at DESC LIMIT 20")]
+                return self.send_json({"checkpoints": rows, "chain": verify_chain_detailed(c)})
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "jobs":
                 job = job_or_none(c, user, parts[2])
                 if not job:
@@ -684,13 +823,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         p = urlparse(self.path)
         parts = [x for x in p.path.split("/") if x]
-        data = self.body_json()
+        _n = int(self.headers.get("Content-Length") or 0)
+        self._raw_body = self.rfile.read(_n) if _n else b"{}"
+        try:
+            data = json.loads(self._raw_body or b"{}")
+        except Exception:
+            data = {}
         self._captured, self._idem_spec, self._idem_replay = None, None, False
         c = conn()
         try:
-            # --- login (only unauthenticated mutation) ---
+            # --- login / password reset (only unauthenticated mutations) ---
             if parts == ["api", "auth", "login"]:
                 return self._login(c, data)
+            if parts == ["api", "auth", "reset-request"]:
+                return self._reset_request(c, data)
+            if parts == ["api", "auth", "reset-confirm"]:
+                return self._reset_confirm(c, data)
+            if parts == ["api", "webhooks", "inbound"]:
+                return self._webhook_inbound(c, data)
             user, sess = self.session_user(c)
             if not user:
                 return self.send_json({"error": "authentication required"}, 401)
@@ -710,6 +860,86 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(b'{"logged_out":true}')
                 return
+
+            if parts == ["api", "auth", "logout-all"]:
+                c.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))
+                audit(c, firm, None, actor, "logout_all_sessions_revoked", "")
+                c.commit()
+                self.send_response(200)
+                self.send_header("Set-Cookie", f"gst_session=; {self.cookie_flags()}; Max-Age=0")
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"logged_out":true,"revoked_all":true}')
+                return
+
+            if parts == ["api", "auth", "mfa", "enroll"]:
+                if user["mfa_enabled"]:
+                    return self.send_json({"error": "MFA already enabled"}, 409)
+                secret_b32 = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+                c.execute("UPDATE users SET mfa_pending_secret=? WHERE id=?", (secret_b32, user["id"]))
+                audit(c, firm, None, actor, "mfa_enroll_started", "")
+                c.commit()
+                uri = f"otpauth://totp/GSTClose:{user['email']}?secret={secret_b32}&issuer=GSTCloseAssociate"
+                return self.send_json({"secret": secret_b32, "otpauth_uri": uri})
+
+            if parts == ["api", "auth", "mfa", "confirm"]:
+                pending = user["mfa_pending_secret"] or ""
+                accepted = totp_verify(pending, data.get("code") or data.get("totp") or "", 0)
+                if accepted is None:
+                    audit(c, firm, None, actor, "mfa_confirm_failed", "")
+                    c.commit()
+                    return self.send_json({"error": "invalid MFA code"}, 401)
+                c.execute("UPDATE users SET mfa_secret=?, mfa_enabled=1, mfa_pending_secret='', mfa_last_counter=? WHERE id=?",
+                          (pending, accepted, user["id"]))
+                audit(c, firm, None, actor, "mfa_enabled", "")
+                c.commit()
+                return self.send_json({"enabled": True})
+
+            if parts == ["api", "auth", "mfa", "disable"]:
+                if not verify_password(data.get("password") or "", user["password_hash"] or ""):
+                    return self.send_json({"error": "password confirmation required"}, 401)
+                c.execute("UPDATE users SET mfa_enabled=0, mfa_secret='', mfa_pending_secret='' WHERE id=?", (user["id"],))
+                audit(c, firm, None, actor, "mfa_disabled", "")
+                c.commit()
+                return self.send_json({"enabled": False})
+
+            if parts == ["api", "admin", "revoke-sessions"]:
+                if user["role"] != "ca":
+                    return self.send_json({"error": "CA only"}, 403)
+                target = c.execute("SELECT * FROM users WHERE id=? AND firm_id=?", (data.get("user_id"), firm)).fetchone()
+                if not target:
+                    return self.send_json({"error": "user not found in firm"}, 404)
+                cur = c.execute("DELETE FROM sessions WHERE user_id=?", (target["id"],))
+                audit(c, firm, None, actor, "sessions_revoked", f"user={target['email']} count={cur.rowcount}")
+                c.commit()
+                return self.send_json({"revoked": cur.rowcount})
+
+            if parts == ["api", "admin", "reset-mfa"]:
+                if user["role"] != "ca":
+                    return self.send_json({"error": "CA only"}, 403)
+                target = c.execute("SELECT * FROM users WHERE id=? AND firm_id=?", (data.get("user_id"), firm)).fetchone()
+                if not target:
+                    return self.send_json({"error": "user not found in firm"}, 404)
+                c.execute("UPDATE users SET mfa_enabled=0, mfa_secret='', mfa_pending_secret='', mfa_last_counter=0 WHERE id=?", (target["id"],))
+                c.execute("DELETE FROM sessions WHERE user_id=?", (target["id"],))
+                audit(c, firm, None, actor, "mfa_reset_by_ca", f"user={target['email']}")
+                c.commit()
+                return self.send_json({"mfa_reset": True, "sessions_revoked": True})
+
+            if parts == ["api", "admin", "audit-checkpoint"]:
+                if user["role"] != "ca":
+                    return self.send_json({"error": "CA only"}, 403)
+                det = verify_chain_detailed(c)
+                created = utcnow().strftime("%Y-%m-%d %H:%M:%S")
+                cp_hash = sha256_hex(f"{det['upto_id']}|{det['head_hash']}|{det['count']}|{created}")
+                cid = str(uuid.uuid4())
+                c.execute("INSERT INTO audit_checkpoints VALUES(?,?,?,?,?,?,?)",
+                          (cid, det["upto_id"], det["head_hash"], det["count"], cp_hash, actor, created))
+                audit(c, firm, None, actor, "audit_checkpoint_created", f"upto={det['upto_id']} count={det['count']}")
+                c.commit()
+                return self.send_json({"checkpoint_id": cid, "upto_audit_id": det["upto_id"],
+                                       "head_hash": det["head_hash"], "entry_count": det["count"],
+                                       "checkpoint_hash": cp_hash, "chain_ok": det["ok"]}, 201)
 
             if parts == ["api", "clients"]:
                 gstin = (data.get("gstin") or "").upper().strip()
@@ -756,6 +986,9 @@ class Handler(BaseHTTPRequestHandler):
                 c.commit()
                 return self.send_json({"purged": len(jobs)})
 
+            if parts == ["api", "comms", "process-queue"]:
+                return self._process_queue(c, user, data)
+
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "clients" and len(parts) == 3:
                 return self.send_json({"error": "use DELETE /api/clients/{id}"}, 405)
 
@@ -780,6 +1013,13 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(json.loads(hit["response_json"]))
                     self._idem_spec = (firm, idem_key, endpoint, req_hash)
 
+                # D-19 terminal-state guard: no endpoint may mutate a closed job,
+                # and a filed job may only be closed. (Reads/package unaffected.)
+                if job["status"] == "closed":
+                    return self.send_json({"error": "Job is closed; no further transitions or mutations permitted", "code": "JOB_CLOSED"}, 409)
+                if job["status"] == "filed" and action != "close":
+                    return self.send_json({"error": "Job is filed; only close is permitted", "code": "JOB_FILED"}, 409)
+
                 if action == "upload":
                     kind = data.get("kind", "books")
                     text = data.get("content_text", "")
@@ -802,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
                             c.rollback()
                             return self.send_json({"error": str(ve)}, 422)
                         if job["status"] in ("documents_requested", "awaiting_client"):
-                            c.execute("UPDATE jobs SET status='documents_received' WHERE id=?", (jid,))
+                            try_transition(c, firm, jid, "documents_received", actor, "upload")
                         try:
                             summary = _run_reconciliation(c, firm, jid, actor)
                         except Exception as ex:
@@ -872,15 +1112,22 @@ class Handler(BaseHTTPRequestHandler):
                     channel = data.get("channel", "whatsapp")
                     if channel not in ("whatsapp", "email"):
                         return self.send_json({"error": "channel must be whatsapp|email"}, 422)
+                    # Rule 7 consent gate: no WhatsApp without recorded opt-in.
+                    if channel == "whatsapp" and not job.get("whatsapp_opt_in"):
+                        audit(c, firm, jid, actor, "client_followup_blocked_no_consent", channel)
+                        c.commit()
+                        return self.send_json({"error": "Client has no recorded WhatsApp opt-in; use email or record consent first", "code": "CONSENT_REQUIRED"}, 409)
                     to_addr = job["contact_phone"] if channel == "whatsapp" else job["contact_email"]
-                    c.execute("INSERT INTO communications VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
+                    if not to_addr:
+                        return self.send_json({"error": f"no {channel} contact address for client"}, 422)
+                    c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,created_at)"
+                              " VALUES(?,?,?,?,?,?,?,?,?,'out',0,datetime('now'))",
                               (str(uuid.uuid4()), firm, jid, channel, to_addr,
-                               f"GST {job['period']} documents needed - {job['client_name']}", body, "queued_draft", idem_key or ""))
-                    if job["status"] in TRANSITIONS and "awaiting_client" in TRANSITIONS[job["status"]]:
-                        c.execute("UPDATE jobs SET status='awaiting_client' WHERE id=?", (jid,))
+                               f"GST {job['period']} documents needed - {job['client_name']}", body, "queued", idem_key or ""))
+                    try_transition(c, firm, jid, "awaiting_client", actor, "request-documents")
                     audit(c, firm, jid, actor, f"client_followup_queued:{channel}", body[:160])
                     c.commit()
-                    return self.send_json({"sent": False, "queued_draft": True, "channel": channel, "to": to_addr, "body": body, "status": self.new_status(c, jid)})
+                    return self.send_json({"sent": False, "queued": True, "delivered": False, "channel": channel, "to": to_addr, "body": body, "status": self.new_status(c, jid)})
 
                 if action == "client-reply":
                     # A client response NEVER resolves a financial discrepancy by itself.
@@ -892,24 +1139,9 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"duplicate_event": True, "resolved": 0, "status": self.new_status(c, jid)})
                     note = data.get("note", "Client provided clarification / documents")
                     evidence_ref = data.get("evidence_ref", "")
-                    invalidate_approval(c, firm, jid, actor, "client response changed exception states")
-                    ids = data.get("exception_ids") or [r["id"] for r in c.execute(
-                        f"SELECT id FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND owner='client'", (jid,))]
-                    n = 0
-                    for eid in ids:
-                        cur = c.execute("UPDATE exceptions SET status='awaiting_verification', evidence_ref=?, resolution_note=?,"
-                                        " updated_at=datetime('now') WHERE id=? AND job_id=? AND status='open'",
-                                        (evidence_ref, note, eid, jid))
-                        n += cur.rowcount
-                    c.execute("INSERT INTO communications VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
-                              (str(uuid.uuid4()), firm, jid, "client_reply", job["contact_email"],
-                               f"Client reply {job['period']}", note, "recorded", event_id))
-                    blocking = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND blocks_filing=1", (jid,)).fetchone()["n"]
-                    newst = "exceptions_open" if blocking else "awaiting_review"
-                    if job["status"] in TRANSITIONS and newst in TRANSITIONS.get(job["status"], {"awaiting_review", "exceptions_open"}):
-                        c.execute("UPDATE jobs SET status=? WHERE id=?", (newst, jid))
-                    audit(c, firm, jid, "client-coordinator", "client_reply_recorded_awaiting_verification",
-                          f"evidence_ref={evidence_ref or 'NONE'} items={n}")
+                    n = _apply_client_response(c, firm, job, actor, note, evidence_ref, event_id,
+                                               "client_reply", job["contact_email"],
+                                               exception_ids=data.get("exception_ids"))
                     c.commit()
                     return self.send_json({"awaiting_verification": n, "resolved": 0, "evidence_ref": evidence_ref,
                                            "status": self.new_status(c, jid)})
@@ -920,7 +1152,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not ex or ex["status"] not in ("open", "awaiting_verification"):
                         return self.send_json({"error": "exception not found/open"}, 404)
                     note = data.get("note", "")
-                    evidence_ref = data.get("evidence_ref") or ex["evidence_ref"] or ""
+                    # R2 tightening: the resolver must explicitly supply evidence_ref at
+                    # resolution time; evidence stored by a client reply alone is not
+                    # a resolution attestation.
+                    evidence_ref = data.get("evidence_ref") or ""
                     if ex["blocks_filing"] and not evidence_ref:
                         return self.send_json({"error": "evidence_ref required to resolve a blocking financial exception",
                                                "code": "EVIDENCE_REQUIRED"}, 422)
@@ -933,7 +1168,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("UPDATE jobs SET human_interventions=human_interventions+1, reviewer_minutes=reviewer_minutes+10 WHERE id=?", (jid,))
                     remaining_block = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND blocks_filing=1", (jid,)).fetchone()["n"]
                     if remaining_block == 0 and self.new_status(c, jid) in ("exceptions_open", "awaiting_verification"):
-                        c.execute("UPDATE jobs SET status='awaiting_review' WHERE id=?", (jid,))
+                        try_transition(c, firm, jid, "awaiting_review", actor, "exception_resolved")
                     audit(c, firm, jid, actor, "exception_resolved", f"{note} | evidence={evidence_ref}")
                     c.commit()
                     return self.send_json({"resolved": True, "status": self.new_status(c, jid)})
@@ -943,6 +1178,17 @@ class Handler(BaseHTTPRequestHandler):
                         audit(c, firm, jid, actor, "approval_rejected_non_ca", "")
                         c.commit()
                         return self.send_json({"error": "Only the CA reviewer can approve a filing package"}, 403)
+                    # serialize approvals: concurrent approvers queue on the write lock,
+                    # then re-read status so exactly one wins (D-19 concurrency test)
+                    if not c.in_transaction:
+                        c.execute("BEGIN IMMEDIATE")
+                    job = dict(job_or_none(c, user, jid))
+                    if job["status"] not in ("awaiting_review", "exceptions_open", "reconciled", "awaiting_verification"):
+                        c.rollback()
+                        return self.send_json({"error": f"Cannot approve from status {job['status']}", "code": "ILLEGAL_TRANSITION"}, 409)
+                    if not c.execute("SELECT summary FROM summaries WHERE job_id=?", (jid,)).fetchone():
+                        c.rollback()
+                        return self.send_json({"error": "No successful reconciliation exists for this job", "code": "NO_RECONCILIATION"}, 409)
                     open_excs = [dict(r) for r in c.execute(
                         f"SELECT * FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC}", (jid,))]
                     hard = [e for e in open_excs if e["type"] in HARD_BLOCKERS]
@@ -960,13 +1206,10 @@ class Handler(BaseHTTPRequestHandler):
                                                "blocking": len(soft_blocking)}, 409)
                     if soft_blocking and data.get("override") and not (data.get("note") or "").strip():
                         return self.send_json({"error": "override requires a recorded note"}, 422)
-                    if job["status"] not in ("awaiting_review", "exceptions_open", "reconciled", "awaiting_verification"):
-                        return self.send_json({"error": f"Cannot approve from status {job['status']}"}, 409)
                     # immutable snapshot bound to the exact package + data version
-                    fresh = dict(job_or_none(c, user, jid))
-                    summary = _run_reconciliation(c, firm, jid, actor) if not c.execute("SELECT summary FROM summaries WHERE job_id=?", (jid,)).fetchone() else None
+                    fresh = job
                     detail_s = c.execute("SELECT summary FROM summaries WHERE job_id=?", (jid,)).fetchone()
-                    snap_summary = json.loads(detail_s["summary"]) if detail_s else (summary or {})
+                    snap_summary = json.loads(detail_s["summary"]) if detail_s else {}
                     data_hash_now = _data_hash(c, jid)
                     c.execute("UPDATE jobs SET data_hash=? WHERE id=?", (data_hash_now, jid))
                     fresh["data_hash"] = data_hash_now
@@ -974,7 +1217,8 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?,NULL,datetime('now'))",
                               (str(uuid.uuid4()), firm, jid, pk_hash, data_hash_now,
                                json.dumps(snap_summary), actor, data.get("note", ""), 1 if data.get("override") else 0))
-                    c.execute("UPDATE jobs SET status='approved', approved_by=?, approved_at=datetime('now'),"
+                    apply_transition(c, firm, jid, "approved", actor, "approve")
+                    c.execute("UPDATE jobs SET approved_by=?, approved_at=datetime('now'),"
                               " human_interventions=human_interventions+1, reviewer_minutes=reviewer_minutes+15 WHERE id=?", (actor, jid))
                     audit(c, firm, jid, actor, "ca_approved" + ("_WITH_OVERRIDE" if data.get("override") else ""),
                           f"package_hash={pk_hash[:16]} note={data.get('note','')}")
@@ -983,19 +1227,22 @@ class Handler(BaseHTTPRequestHandler):
                                            "blocking_overridden": len(soft_blocking)})
 
                 if action == "record-filing":
+                    if user["role"] != "ca":
+                        return self.send_json({"error": "Only the CA reviewer may record a filing acknowledgement"}, 403)
                     if job["status"] != "approved":
-                        return self.send_json({"error": "Filing can only be recorded after CA approval"}, 409)
+                        return self.send_json({"error": "Filing can only be recorded after CA approval", "code": "ILLEGAL_TRANSITION"}, 409)
                     ack = (data.get("acknowledgement") or "").strip()
                     if not ack:
                         return self.send_json({"error": "acknowledgement required - record the reference issued after the authorised filing process"}, 422)
-                    approval = c.execute("SELECT * FROM approvals WHERE job_id=? AND firm_id=? ORDER BY created_at DESC LIMIT 1", (jid, firm)).fetchone()
+                    approval = c.execute("SELECT * FROM approvals WHERE job_id=? AND firm_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (jid, firm)).fetchone()
                     if not approval or approval["invalidated_at"]:
                         return self.send_json({"error": "approval snapshot missing/invalidated; re-approval required", "code": "APPROVAL_INVALIDATED"}, 409)
                     current_hash = compute_package_hash(c, firm, dict(job))
                     if current_hash != approval["package_hash"]:
                         return self.send_json({"error": "data changed since approval (package hash mismatch); re-approval required",
                                                "code": "APPROVAL_STALE"}, 409)
-                    c.execute("UPDATE jobs SET status='filed', filing_ack=? WHERE id=?", (ack, jid))
+                    apply_transition(c, firm, jid, "filed", actor, "record-filing")
+                    c.execute("UPDATE jobs SET filing_ack=? WHERE id=?", (ack, jid))
                     audit(c, firm, jid, actor, "filing_acknowledgement_recorded", ack)
                     c.commit()
                     return self.send_json({"filed_recorded": True, "acknowledgement": ack, "status": "filed",
@@ -1004,7 +1251,7 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "close":
                     if job["status"] != "filed":
                         return self.send_json({"error": "Close only after filing is recorded"}, 409)
-                    c.execute("UPDATE jobs SET status='closed' WHERE id=?", (jid,))
+                    apply_transition(c, firm, jid, "closed", actor, "close")
                     audit(c, firm, jid, actor, "job_closed", "")
                     c.commit()
                     return self.send_json({"closed": True, "status": "closed"})
@@ -1021,27 +1268,183 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             c.close()
 
+    def _reset_request(self, c, data):
+        """Always returns the same generic response (no account enumeration).
+        In production the token is delivered via the firm's email provider;
+        RESET_TOKEN_EXPOSED_FOR_TESTS must never be enabled outside tests."""
+        email = (data.get("email") or "").strip().lower()
+        u = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
+        token = None
+        if u:
+            token = secrets.token_urlsafe(32)
+            expires = (utcnow() + timedelta(minutes=RESET_TOKEN_TTL_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+            c.execute("INSERT INTO password_resets VALUES(?,?,?,?,datetime('now'))",
+                      (sha256_hex(token), u["id"], expires, ""))
+            audit(c, u["firm_id"], None, email, "password_reset_requested", "")
+            c.commit()
+        resp = {"sent": True, "message": "If an account exists for that email, a reset link has been issued."}
+        if token and RESET_TOKEN_EXPOSED_FOR_TESTS:
+            resp["reset_token_demo"] = token
+        return self.send_json(resp)
+
+    def _reset_confirm(self, c, data):
+        token = data.get("token") or ""
+        pw = data.get("password") or ""
+        if len(pw) < 8:
+            return self.send_json({"error": "password must be at least 8 characters"}, 422)
+        row = c.execute("SELECT * FROM password_resets WHERE token_hash=?", (sha256_hex(token),)).fetchone()
+        if not row or row["used_at"] or row["expires_at"] < utcnow().strftime("%Y-%m-%d %H:%M:%S"):
+            return self.send_json({"error": "reset token invalid, expired, or already used"}, 400)
+        c.execute("UPDATE password_resets SET used_at=datetime('now') WHERE token_hash=?", (sha256_hex(token),))
+        c.execute("UPDATE users SET password_hash=? WHERE id=?", (hash_password(pw), row["user_id"]))
+        c.execute("DELETE FROM sessions WHERE user_id=?", (row["user_id"],))  # revoke all sessions
+        u = c.execute("SELECT email,firm_id FROM users WHERE id=?", (row["user_id"],)).fetchone()
+        audit(c, u["firm_id"] if u else "auth-unknown", None, u["email"] if u else "", "password_reset_completed", "")
+        c.commit()
+        return self.send_json({"reset": True})
+
+    def _process_queue(self, c, user, data):
+        """Outbound delivery via provider-independent adapters. A configured
+        provider URL receives a signed POST; no provider configured means the
+        message honestly stays queued (not marked sent/delivered)."""
+        firm, actor = user["firm_id"], f"{user['name']} <{user['email']}>"
+        limit = min(int(data.get("limit") or 10), 50)
+        rows = [dict(r) for r in c.execute(
+            "SELECT cm.*, j.client_id FROM communications cm JOIN jobs j ON j.id=cm.job_id"
+            " WHERE cm.firm_id=? AND cm.status='queued' ORDER BY cm.created_at LIMIT ?", (firm, limit))]
+        delivered = dead = skipped = 0
+        for m in rows:
+            if not can_access_client(c, user, m["client_id"]):
+                continue
+            url = PROVIDER_URLS.get(m["channel"], "")
+            if not url or not PROVIDER_SECRET:
+                skipped += 1
+                continue
+            payload = json.dumps({"comm_id": m["id"], "channel": m["channel"], "to": m["to_addr"],
+                                  "subject": m["subject"], "body": m["body"]}).encode()
+            sig = hmac.new(PROVIDER_SECRET.encode(), payload, hashlib.sha256).hexdigest()
+            req = urllib.request.Request(url, data=payload, method="POST",
+                                         headers={"Content-Type": "application/json", "X-Signature": sig})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp_body = resp.read().decode(errors="ignore")
+                    try:
+                        provider_id = json.loads(resp_body or "{}").get("id", "")
+                    except Exception:
+                        provider_id = ""
+                    c.execute("UPDATE communications SET status='delivered', attempts=attempts+1, provider_message_id=?, last_error='' WHERE id=?",
+                              (str(provider_id), m["id"]))
+                    audit(c, firm, m["job_id"], actor, "comm_delivered", f"{m['channel']} provider_id={provider_id}")
+                    delivered += 1
+            except Exception as ex:
+                attempts = (m["attempts"] or 0) + 1
+                new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "queued"
+                c.execute("UPDATE communications SET status=?, attempts=?, last_error=? WHERE id=?",
+                          (new_status, attempts, str(ex)[:300], m["id"]))
+                audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
+                      str(ex)[:200])
+                if new_status == "dead_letter":
+                    dead += 1
+            c.commit()
+        return self.send_json({"processed": len(rows), "delivered": delivered, "dead_lettered": dead,
+                               "skipped_no_provider": skipped})
+
+    def _webhook_inbound(self, c, data):
+        """Provider inbound webhook: HMAC-verified, deduplicated by event_id,
+        attachments validated before any workflow effect. A valid reply still
+        only moves items to awaiting_verification (never resolves)."""
+        if not WEBHOOK_SECRET:
+            return self.send_json({"error": "inbound webhook not configured"}, 503)
+        sig = self.headers.get("X-Webhook-Signature", "")
+        expected = hmac.new(WEBHOOK_SECRET.encode(), self._raw_body or b"", hashlib.sha256).hexdigest()
+        if not sig or not secrets.compare_digest(sig, expected):
+            audit(c, data.get("firm_id") or "webhook", None, "provider-webhook", "webhook_signature_failed", "")
+            c.commit()
+            return self.send_json({"error": "invalid webhook signature"}, 401)
+        event_id = str(data.get("event_id") or "")
+        firm_id = data.get("firm_id") or ""
+        job_id = data.get("job_id") or ""
+        if not event_id or not job_id:
+            return self.send_json({"error": "event_id and job_id required"}, 422)
+        for att in data.get("attachments") or []:
+            fname = att.get("filename") or ""
+            ext = os.path.splitext(fname)[1].lower()
+            if ext not in ATTACHMENT_ALLOWLIST:
+                audit(c, firm_id or "webhook", None, "provider-webhook", "webhook_attachment_rejected", fname)
+                c.commit()
+                return self.send_json({"error": f"attachment type rejected: {fname}"}, 422)
+            if att.get("content_type") and att["content_type"] != ATTACHMENT_ALLOWLIST[ext]:
+                return self.send_json({"error": f"attachment content-type mismatch: {fname}"}, 422)
+            if int(att.get("size_bytes") or 0) > ATTACHMENT_MAX_BYTES:
+                return self.send_json({"error": f"attachment too large: {fname}"}, 422)
+        job_row = c.execute("SELECT j.*, cl.name client_name, cl.contact_email FROM jobs j JOIN clients cl ON cl.id=j.client_id"
+                            " WHERE j.id=? AND j.firm_id=?", (job_id, firm_id)).fetchone()
+        if not job_row:
+            return self.send_json({"error": "job not found for firm"}, 404)
+        job = dict(job_row)
+        dedupe_key = f"{data.get('provider', 'webhook')}:{event_id}"
+        if c.execute("SELECT 1 FROM communications WHERE job_id=? AND event_id=?", (job_id, dedupe_key)).fetchone():
+            return self.send_json({"duplicate_event": True, "resolved": 0})
+        evidence_ref = data.get("evidence_ref") or ""
+        if not evidence_ref and data.get("attachments"):
+            evidence_ref = "attachments:" + ",".join(str(a.get("sha256", "")) for a in data["attachments"])
+        note = data.get("note") or data.get("body") or "Client response via provider webhook"
+        n = _apply_client_response(c, firm_id, job, "provider-webhook", note, evidence_ref,
+                                   dedupe_key, f"webhook:{data.get('provider', 'unknown')}",
+                                   data.get("from_addr") or job["contact_email"])
+        c.commit()
+        return self.send_json({"processed": True, "awaiting_verification": n, "resolved": 0,
+                               "status": self.new_status(c, job_id)})
+
+    def _record_attempt(self, c, email, success):
+        c.execute("INSERT INTO login_attempts(email,success,created_at) VALUES(?,?,datetime('now'))", (email, success))
+
     def _login(self, c, data):
         email = (data.get("email") or "").strip().lower()
         pw = data.get("password") or ""
         now = utcnow()
-        fails = [t for t in _login_failures.get(email, []) if (now - t).total_seconds() < 60]
-        _login_failures[email] = fails
-        if len(fails) >= 10:
+        # persistent (DB-backed) throttling: survives restarts, counts failures in window
+        window_start = (now - timedelta(minutes=LOGIN_WINDOW_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            recent_fails = c.execute("SELECT COUNT(*) n FROM login_attempts WHERE email=? AND success=0 AND created_at>=?",
+                                     (email, window_start)).fetchone()["n"]
+        except Exception:
+            recent_fails = 0
+        if recent_fails >= LOGIN_MAX_FAILS_PER_WINDOW:
+            self._record_attempt(c, email, 0)
+            audit(c, "auth-unknown", None, email, "login_throttled", f"fails={recent_fails}")
+            c.commit()
             return self.send_json({"error": "too many failed attempts; try again later"}, 429)
         u = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-        if not u or not u["password_hash"] or not verify_password(pw, u["password_hash"]):
-            fails.append(now)
+        pw_ok = bool(u and u["password_hash"] and verify_password(pw, u["password_hash"]))
+        if not pw_ok:
+            self._record_attempt(c, email, 0)
             audit(c, u["firm_id"] if u else "auth-unknown", None, email, "login_failed", "")
             c.commit()
-            return self.send_json({"error": "invalid credentials"}, 401)
-        _login_failures.pop(email, None)
+            return self.send_json({"error": "invalid credentials"}, 401)  # identical for unknown user (no enumeration)
+        # MFA second factor (only after password verified; no session issued yet)
+        mfa_enabled = bool(u["mfa_enabled"]) if "mfa_enabled" in u.keys() else False
+        if mfa_enabled:
+            accepted = totp_verify(u["mfa_secret"], data.get("totp") or data.get("mfa_code") or "",
+                                   int(u["mfa_last_counter"] or 0))
+            if not data.get("totp") and not data.get("mfa_code"):
+                audit(c, u["firm_id"], None, email, "login_mfa_challenge", "")
+                c.commit()
+                return self.send_json({"mfa_required": True, "error": "MFA code required"}, 200)
+            if accepted is None:
+                self._record_attempt(c, email, 0)
+                audit(c, u["firm_id"], None, email, "login_mfa_failed", "")
+                c.commit()
+                return self.send_json({"mfa_required": True, "error": "invalid MFA code"}, 401)
+            c.execute("UPDATE users SET mfa_last_counter=? WHERE id=?", (accepted, u["id"]))
+        self._record_attempt(c, email, 1)
         token = secrets.token_urlsafe(32)
         csrf = secrets.token_urlsafe(24)
         expires = (now + timedelta(hours=SESSION_TTL_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
-        c.execute("INSERT INTO sessions VALUES(?,?,?,?,datetime('now'),?)",
+        c.execute("INSERT INTO sessions(token_hash,user_id,firm_id,csrf_token,created_at,expires_at,last_seen_at)"
+                  " VALUES(?,?,?,?,datetime('now'),?,datetime('now'))",
                   (sha256_hex(token), u["id"], u["firm_id"], csrf, expires))
-        audit(c, u["firm_id"], None, f"{u['name']} <{email}>", "login_success", "")
+        audit(c, u["firm_id"], None, f"{u['name']} <{email}>", "login_success", "mfa" if mfa_enabled else "")
         c.commit()
         f = c.execute("SELECT * FROM firms WHERE id=?", (u["firm_id"],)).fetchone()
         body = json.dumps({"user": {k: u[k] for k in ("id", "firm_id", "email", "name", "role")},
@@ -1050,7 +1453,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Set-Cookie", f"gst_session={token}; HttpOnly; SameSite=Strict; Path=/")
+        self.send_header("Set-Cookie", f"gst_session={token}; {self.cookie_flags()}")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
