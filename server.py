@@ -3214,14 +3214,25 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "not found"}, 404)
         finally:
             if getattr(self, "_idem_spec", None) and getattr(self, "_captured", None) and not getattr(self, "_idem_replay", False):
-                try:
-                    firm_id, key, endpoint, req_hash = self._idem_spec
-                    code, obj = self._captured
-                    c.execute("INSERT OR IGNORE INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
-                              (firm_id, key, endpoint, req_hash, json.dumps(obj)))
-                    c.commit()
-                except Exception:
-                    pass
+                # R10 corrective: retry the idempotency record on transient DB locks.
+                # Losing this row silently breaks exactly-once semantics (a retry then
+                # re-executes side effects), so busy/locked failures are retried with
+                # rollback instead of being swallowed on the first attempt.
+                firm_id, key, endpoint, req_hash = self._idem_spec
+                code, obj = self._captured
+                for _attempt in range(8):
+                    try:
+                        c.execute("INSERT OR IGNORE INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
+                                  (firm_id, key, endpoint, req_hash, json.dumps(obj)))
+                        c.commit()
+                        break
+                    except Exception:
+                        try:
+                            c.rollback()
+                        except Exception:
+                            pass
+                        if _attempt < 7:
+                            time.sleep(0.05 * (_attempt + 1))
             c.close()
 
     def _reset_request(self, c, data):
