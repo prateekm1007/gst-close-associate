@@ -28,6 +28,11 @@ from datetime import date, datetime, timedelta, timezone
 
 def utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+class WebhookClaimUnavailable(Exception):
+    """Dedupe store unavailable (lock/IO) — caller must 503 for provider retry,
+    never treat as a duplicate event (R10 corrective §9)."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -158,7 +163,7 @@ def _evidence_doc_valid(c, doc):
         return False
 
 
-PURPOSE_SPECIFIC = {"RCM_TAX_PAYMENT", "IMPORT_BOE", "IMPORT_IGST_PAYMENT", "ISD_DISTRIBUTION", "S16_EXCEPTION"}
+PURPOSE_SPECIFIC = {"RCM_TAX_PAYMENT", "IMPORT_BOE", "IMPORT_IGST_PAYMENT", "ISD_DISTRIBUTION", "S16_EXCEPTION", "FILING_RECEIPT"}
 
 
 def _verified_evidence_sets(c, firm_id, job_id):
@@ -218,6 +223,75 @@ def _consume_confirm_token(c, firm_id, actor, token, scope):
         return False
     c.execute("UPDATE destructive_confirmations SET used_at=datetime('now') WHERE token_hash=?", (row["token_hash"],))
     return True
+
+
+class IdempotencyUnavailable(Exception):
+    """Idempotency store could not persist the claim — caller must fail the
+    request BEFORE any side effect (R10 corrective §13)."""
+
+
+def _idem_claim(c, firm_id, key, endpoint, req_hash):
+    """Durable idempotency claim (R10 corrective §13). BEFORE any handler side
+    effect, atomically persist a placeholder row (response_json='') and commit.
+    Returns ('claimed', None) | ('replay', row) | ('pending', row) | ('conflict', row).
+    A fresh pending row means an identical request is in-flight (or crashed after
+    committing side effects): never re-execute. Stale pending rows (>10 min,
+    process-interruption recovery) are reclaimed. Transient DB locks are retried;
+    persistent failure raises IdempotencyUnavailable."""
+    for _attempt in range(6):
+        try:
+            row = c.execute("SELECT * FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                            (firm_id, key, endpoint)).fetchone()
+            if row:
+                if row["request_hash"] != req_hash:
+                    return "conflict", row
+                if row["response_json"]:
+                    return "replay", row
+                try:
+                    _age = (utcnow() - datetime.strptime(row["created_at"][:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
+                except Exception:
+                    _age = 0
+                if _age < 600:
+                    return "pending", row
+                c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                          (firm_id, key, endpoint))
+                c.commit()
+                continue
+            c.execute("INSERT INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
+                      (firm_id, key, endpoint, req_hash, ""))
+            c.commit()
+            return "claimed", None
+        except sqlite3.OperationalError:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            if _attempt < 5:
+                time.sleep(0.1 * (_attempt + 1))
+    raise IdempotencyUnavailable("idempotency store busy after retries")
+
+
+def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json):
+    """Record the captured response into the claimed placeholder row. Retries
+    transient locks; returns True on success. On ultimate failure the caller
+    MUST audit explicitly (the placeholder still prevents re-execution)."""
+    for _attempt in range(8):
+        try:
+            cur = c.execute("UPDATE idempotency_keys SET response_json=? WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                            (resp_json, firm_id, key, endpoint))
+            if not cur.rowcount:
+                c.execute("INSERT INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
+                          (firm_id, key, endpoint, req_hash, resp_json))
+            c.commit()
+            return True
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            if _attempt < 7:
+                time.sleep(0.05 * (_attempt + 1))
+    return False
 
 
 def _invalid_verified_evidence(c, firm_id, job_id):
@@ -496,6 +570,20 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
             return "document_ref required for ISD distribution evidence"
         if (inv["isd_document_ref"] or "").strip() and ref != inv["isd_document_ref"].strip():
             return "document_ref does not match the invoice ISD reference"
+    elif purpose == "FILING_RECEIPT":
+        # Verified filing receipt (R10 corrective §3): binds a portal filing date
+        # + acknowledgement to this job/invoice carrier. Upload alone proves
+        # nothing — record-filing additionally requires integrity verification
+        # AND separate CA substantive review of this document.
+        _fd = str(data.get("filing_date") or "").strip()
+        try:
+            if datetime.strptime(_fd, "%Y-%m-%d").strftime("%Y-%m-%d") != _fd:
+                raise ValueError
+        except Exception:
+            return "filing_date (YYYY-MM-DD) required in filing receipt metadata"
+        _ack = str(data.get("acknowledgement") or data.get("filing_ack") or "").strip()
+        if not _ack:
+            return "acknowledgement required in filing receipt metadata"
     elif purpose == "S16_EXCEPTION":
         # R10 corrective §2: structured, invoice-bound statutory metadata for the
         # Section 16(6) cancellation/revocation exception. The document must
@@ -518,8 +606,10 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
             return "S16_EXCEPTION evidence requires cancellation_order_date and revocation_order_date (Section 16(6) orders)"
         if _order is not None and _rev is not None and _rev < _order:
             return "revocation_order_date cannot precede cancellation_order_date"
-        if _eff is not None and _order is not None and _eff < _order:
-            return "cancellation_effective_date cannot precede the cancellation order date"
+        # NOTE: an effective cancellation date EARLIER than the order date is
+        # valid — s.29(2) permits cancellation from a specified (retrospective)
+        # date. No chronological order/effective ordering is imposed here; the
+        # engine applies the statutory tests to each date separately.
         _job_row = c.execute("SELECT client_id FROM jobs WHERE id=?", (job_id,)).fetchone()
         _client = c.execute("SELECT cancellation_order_date,cancellation_effective_date,revocation_order_date,"
                             " cancellation_date,revocation_date FROM clients WHERE id=?",
@@ -599,6 +689,31 @@ def needs_rehash(stored):
 
 
 DUMMY_HASH = hash_password("dummy-password-for-timing-equalization-only")
+
+
+def _kdf_iterations(stored):
+    """Iteration count encoded in a stored hash (v2 explicit; legacy v1 = 120k;
+    empty/unparseable = 0)."""
+    try:
+        s = str(stored or "")
+        if s.startswith("v2$pbkdf2-sha256$"):
+            return int(s.split("$")[2])
+        if "$" in s:
+            return 120_000
+    except Exception:
+        pass
+    return 0
+
+
+def _equalise_failed_login_kdf(pw, performed_iters):
+    """Top up failed-login KDF work to KDF_ITERATIONS (R10 corrective §10):
+    legacy (120k) and any sub-current hashes get the remainder via a dummy
+    verify, so unknown/legacy/current/empty-hash failures all cost ~600k."""
+    extra = KDF_ITERATIONS - int(performed_iters or 0)
+    if extra > 0:
+        _parts = DUMMY_HASH.split("$")
+        _parts[2] = str(extra)
+        verify_password(pw, "$".join(_parts))  # result deliberately ignored (timing only)
 
 
 def _stepup_ok(c, user, data):
@@ -699,7 +814,11 @@ CREATE TABLE IF NOT EXISTS destructive_confirmations(token_hash TEXT PRIMARY KEY
 CREATE TABLE IF NOT EXISTS webhook_events(provider TEXT, firm_id TEXT, event_id TEXT, callback_type TEXT, created_at TEXT,
   PRIMARY KEY(provider, firm_id, event_id, callback_type));
 CREATE TABLE IF NOT EXISTS firm_webhook_secrets(firm_id TEXT PRIMARY KEY, secret_text TEXT, created_at TEXT, revoked_at TEXT DEFAULT '');
-CREATE TABLE IF NOT EXISTS audit_checkpoints(id TEXT PRIMARY KEY, upto_audit_id INT, head_hash TEXT, entry_count INT, checkpoint_hash TEXT, created_by TEXT, firm_id TEXT DEFAULT '', created_at TEXT, firm_count INT DEFAULT 0);
+CREATE TABLE IF NOT EXISTS statutory_dates(id TEXT PRIMARY KEY, firm_id TEXT, client_id TEXT, fy_start INT, kind TEXT,
+  date_value TEXT, scope_json TEXT DEFAULT '{}', evidence_ref TEXT DEFAULT '', reason TEXT DEFAULT '', created_by TEXT, created_at TEXT,
+  UNIQUE(client_id, fy_start, kind));
+CREATE TABLE IF NOT EXISTS audit_checkpoints(id TEXT PRIMARY KEY, upto_audit_id INT, head_hash TEXT, entry_count INT, checkpoint_hash TEXT, created_by TEXT, firm_id TEXT DEFAULT '', created_at TEXT, firm_count INT DEFAULT 0,
+  export_status TEXT DEFAULT 'not_configured', export_error TEXT DEFAULT '', exported_at TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS user_clients(user_id TEXT, client_id TEXT, PRIMARY KEY(user_id, client_id));
 CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, firm_id TEXT, name TEXT, gstin TEXT, state_code TEXT,
   contact_name TEXT, contact_email TEXT, contact_phone TEXT, active INT DEFAULT 1, is_qrmp INT DEFAULT 0, created_at TEXT);
@@ -763,7 +882,9 @@ MIGRATIONS = {
                        ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'"),
                        ("claimed_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
     "audit_log": [("prev_hash", "TEXT DEFAULT ''"), ("entry_hash", "TEXT DEFAULT ''"), ("chain_version", "INT DEFAULT 1")],
-    "audit_checkpoints": [("firm_id", "TEXT DEFAULT ''"), ("firm_count", "INT DEFAULT 0")],
+    "audit_checkpoints": [("firm_id", "TEXT DEFAULT ''"), ("firm_count", "INT DEFAULT 0"),
+                          ("export_status", "TEXT DEFAULT 'not_configured'"), ("export_error", "TEXT DEFAULT ''"),
+                          ("exported_at", "TEXT DEFAULT ''")],
     "invoices": [("cess", "TEXT DEFAULT '0'"), ("doc_type", "TEXT DEFAULT 'INV'"), ("ims_status", "TEXT DEFAULT ''"),
                  ("itc_category", "TEXT DEFAULT ''"), ("place_of_supply", "TEXT DEFAULT ''"),
                  ("recipient_gstin", "TEXT DEFAULT ''"), ("rcm_flag", "TEXT DEFAULT ''"),
@@ -1264,7 +1385,29 @@ def invalidate_approval(c, firm_id, job_id, actor, reason):
     return True
 
 
-def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None):
+def _eligibility_snapshot(c, job_id):
+    """Per-invoice Section 16 eligibility snapshot (R10 corrective §4): keyed by
+    (source, supplier GSTIN, invoice no) with deadline, filing-date basis,
+    exception path, blockers and claim-ready amount per invoice."""
+    snap = {}
+    for r in c.execute("SELECT source,supplier_gstin,invoice_no,blockers,eligibility FROM recon_results WHERE job_id=?", (job_id,)):
+        try:
+            elig = json.loads(r["eligibility"] or "{}")
+            blockers = tuple(json.loads(r["blockers"] or "[]"))
+        except Exception:
+            elig, blockers = {}, ()
+        s16 = elig.get("s16") or {}
+        # Drift tuple = statutory DECISIONS (deadline, exception path, blockers,
+        # amount). Filing-date basis/date are provenance inputs recorded in the
+        # snapshot rows but a provenance-only change with identical decisions is
+        # not an eligibility change (e.g. intended due date vs recorded today).
+        snap[(r["source"], r["supplier_gstin"], r["invoice_no"])] = (
+            s16.get("s16_4_deadline"), s16.get("exception_applied"),
+            blockers, elig.get("claim_ready_amount"))
+    return snap
+
+
+def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None, filing_date_basis=None):
     """Idempotent, resumable: safe to re-run any number of times. Open exceptions
     keep their identity/age/evidence across runs (merge by fingerprint); vanished
     ones are marked cleared, never silently deleted. Writes a versioned run row."""
@@ -1321,6 +1464,13 @@ def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None):
             resolved_blockers.add((ex["type"], (ex["supplier_gstin"] or "").strip().upper(),
                                     (ex["resolved_raw_invoice"] or ex["invoice_no"] or "").strip(), ex["doc_type"]))
     portal_rows = load("gstr2b") + load("gstr2bq")
+    # Per-FY statutory dates (R10 corrective §7): annual-return DUE/FIELD dates are
+    # strictly per financial year; a value for one FY never affects another.
+    _smap = _statutory_date_map(c, job["client_id"])
+    _filed_by_fy = {fy: row["date_value"] for (k, fy), row in _smap.items()
+                    if k == "annual_return_filed" and row.get("date_value")}
+    if not _filed_by_fy and client["annual_return_filed_date"]:
+        _filed_by_fy = {int((client["annual_return_filed_date"] or "")[:4]) - 1: client["annual_return_filed_date"]}
     results, exceptions, summary = gst_engine.reconcile(
         load("books"), portal_rows, client["state_code"], client["gstin"],
         prior_book_keys=prior_books, prior_claimed_keys=prior_claimed,
@@ -1328,17 +1478,20 @@ def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None):
         rcm_verified_keys=_ev_sets["rcm"], import_boe_keys=_ev_sets["import_boe"],
         import_igst_keys=_ev_sets["import_igst"], isd_verified_keys=_ev_sets["isd"],
         claim_period=job["period"],
-        annual_return_dates=({int((client["annual_return_filed_date"] or "")[:4]) - 1: client["annual_return_filed_date"]}
-                             if client["annual_return_filed_date"] else None),
+        annual_return_dates=_filed_by_fy or None,
         # Explicit filing/evaluation date: ACTUAL s.39 filing date at record-filing
         # (threaded in), otherwise the engine derives the INTENDED statutory due
         # date for this claim period (QRMP-aware via is_qrmp/state). Never period-end.
         return_filing_date=return_filing_date,
+        filing_date_basis=filing_date_basis,
         is_qrmp=bool(client["is_qrmp"]),
-        cancellation_order_date=(client["cancellation_order_date"] or client["cancellation_date"]) or None,
-        cancellation_effective_date=(client["cancellation_effective_date"] or client["cancellation_order_date"]
+        cancellation_order_date=(_sd_value(_smap, "cancellation_order")
+                                 or client["cancellation_order_date"] or client["cancellation_date"]) or None,
+        cancellation_effective_date=(_sd_value(_smap, "cancellation_effective")
+                                     or client["cancellation_effective_date"] or client["cancellation_order_date"]
                                      or client["cancellation_date"]) or None,
-        revocation_order_date=(client["revocation_order_date"] or client["revocation_date"]) or None,
+        revocation_order_date=(_sd_value(_smap, "revocation_order")
+                               or client["revocation_order_date"] or client["revocation_date"]) or None,
         s16_exception_keys=_ev_sets["s16"])
     data_hash = _data_hash(c, job_id)
 
@@ -1594,14 +1747,41 @@ def _job_doc_max(c, job_id):
     return max(parsed).isoformat() if parsed else None
 
 
+STATUTORY_DATE_KINDS = {"annual_return_due", "annual_return_filed", "proceedings_disposal",
+                        "cancellation_order", "cancellation_effective", "revocation_order"}
+STATUTORY_FY_KINDS = {"annual_return_due", "annual_return_filed", "proceedings_disposal"}
+
+
+def _statutory_date_map(c, client_id):
+    """Per-FY statutory date records (R10 corrective §7): {(kind, fy_start): row}.
+    Event kinds (cancellation/revocation) use fy_start=0."""
+    out = {}
+    try:
+        for r in c.execute("SELECT * FROM statutory_dates WHERE client_id=?", (client_id,)):
+            out[(r["kind"], int(r["fy_start"] or 0))] = dict(r)
+    except Exception:
+        pass
+    return out
+
+
+def _sd_value(smap, kind, fy_start=0):
+    row = smap.get((kind, int(fy_start)))
+    return row["date_value"] if row and row.get("date_value") else None
+
+
 def _job_retention_deadline(c, job):
     client = c.execute("SELECT * FROM clients WHERE id=?", (job["client_id"],)).fetchone()
+    _smap = _statutory_date_map(c, job["client_id"])
+    _y, _m = map(int, str(job["period"]).split("-")[:2])
+    _fy = _y if _m >= 4 else _y - 1
     return statutory_retention_deadline(
         job["period"],
-        proceedings_final_disposal=(client["proceedings_final_disposal_date"] or client["proceedings_until"]) if client else None,
+        proceedings_final_disposal=(_sd_value(_smap, "proceedings_disposal", _fy)
+                                    or (client["proceedings_final_disposal_date"] or client["proceedings_until"]) if client else None),
         legal_hold=bool(client["legal_hold"]) if client else False,
         doc_max=_job_doc_max(c, job["id"]),
-        annual_due=client["annual_return_due_date"] if client else None)
+        annual_due=(_sd_value(_smap, "annual_return_due", _fy)
+                    or (client["annual_return_due_date"] if client else None)))
 
 
 def _job_deletable(c, job):
@@ -1906,6 +2086,110 @@ def csv_cell(v):
     return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
 
 
+def process_communications(c, firm, actor, limit=10, access_user=None):
+    """Outbound delivery via provider-independent adapters. A configured
+    provider URL receives a signed POST; no provider configured means the
+    message honestly stays queued (not marked sent/delivered)."""
+    limit = min(int(limit or 10), 50)
+    # stale claim recovery (>10 min in processing -> back to queued)
+    c.execute("UPDATE communications SET status='queued', claim_token='' WHERE firm_id=? AND status='processing'"
+              " AND claimed_at < datetime('now','-10 minutes')", (firm,))
+    c.commit()
+    # atomic claim: select+mark processing under BEGIN IMMEDIATE so concurrent
+    # workers can never dispatch the same communication twice (R4 s.7)
+    claim_token = uuid.uuid4().hex
+    c.execute("BEGIN IMMEDIATE")
+    cand_ids = [r["id"] for r in c.execute(
+        "SELECT cm.id FROM communications cm LEFT JOIN jobs j ON j.id=cm.job_id"
+        " WHERE cm.firm_id=? AND cm.status IN ('queued','failed') ORDER BY cm.created_at LIMIT ?", (firm, limit))]
+    for _cid in cand_ids:
+        c.execute("UPDATE communications SET status='processing', claim_token=?, claimed_at=datetime('now') WHERE id=? AND status IN ('queued','failed')",
+                  (claim_token, _cid))
+    c.commit()
+    rows = [dict(r) for r in c.execute(
+        "SELECT cm.*, j.client_id FROM communications cm LEFT JOIN jobs j ON j.id=cm.job_id"
+        " WHERE cm.firm_id=? AND cm.claim_token=? ORDER BY cm.created_at", (firm, claim_token))]
+    delivered = accepted = dead = skipped = 0
+    for m in rows:
+        # Jobless account-security messages (password/MFA reset, job_id='')
+        # are firm-scoped already; the client-access check applies only to
+        # job-bound client communications (R10 corrective §5).
+        if access_user is not None and m.get("client_id") and not can_access_client(c, access_user, m["client_id"]):
+            c.execute("UPDATE communications SET status='queued', claim_token='' WHERE id=?", (m["id"],))
+            c.commit()
+            continue
+        url = PROVIDER_URLS.get(m["channel"], "")
+        if not url or not PROVIDER_SECRET:
+            skipped += 1
+            c.execute("UPDATE communications SET status='queued', claim_token='', claimed_at='' WHERE id=?", (m["id"],))
+            c.commit()
+            continue
+        _send_body = m["body"]
+        if "ENC1:" in (m["body"] or ""):
+            # Decrypt ONLY in memory, immediately before provider delivery;
+            # the stored outbox body remains ciphertext. Undecryptable or
+            # expired/consumed tokens fail closed: nothing is sent.
+            _tok = _decrypt_reset_token_from_body(m["body"])
+            _pr = c.execute("SELECT * FROM password_resets WHERE token_hash=?",
+                            (sha256_hex(_tok),)).fetchone() if _tok else None
+            if not (_pr and not _pr["used_at"] and _pr["expires_at"] >= utcnow().strftime("%Y-%m-%d %H:%M:%S")):
+                attempts = (m["attempts"] or 0) + 1
+                new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
+                c.execute("UPDATE communications SET status=?, attempts=?, claim_token='',"
+                          " last_error='reset delivery refused: payload undecryptable or token expired/consumed (fail closed, nothing sent)' WHERE id=?",
+                          (new_status, attempts, m["id"]))
+                audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
+                      "reset payload undecryptable/expired; not dispatched")
+                if new_status == "dead_letter":
+                    dead += 1
+                c.commit()
+                continue
+            _send_body = ("Use this single-use password reset token within "
+                          f"{RESET_TOKEN_TTL_MINUTES} minutes: {_tok}")
+        payload = json.dumps({"comm_id": m["id"], "channel": m["channel"], "to": m["to_addr"],
+                              "subject": m["subject"], "body": _send_body}).encode()
+        sig = hmac.new(PROVIDER_SECRET.encode(), payload, hashlib.sha256).hexdigest()
+        req = urllib.request.Request(url, data=payload, method="POST",
+                                     headers={"Content-Type": "application/json", "X-Signature": sig,
+                                              "Idempotency-Key": m["id"]})  # stable across retries: provider dedupes
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp_body = resp.read().decode(errors="ignore")
+                try:
+                    parsed = json.loads(resp_body or "{}")
+                except Exception:
+                    parsed = {}
+                provider_id = parsed.get("id", "")
+                p_status = str(parsed.get("status", "")).lower()
+                new_comm_status = "delivered" if p_status == "delivered" else "provider_accepted"
+                c.execute("UPDATE communications SET status=?, attempts=attempts+1, provider_message_id=?, last_error='' WHERE id=?",
+                          (new_comm_status, str(provider_id), m["id"]))
+                audit(c, firm, m["job_id"], actor, f"comm_{new_comm_status}", f"{m['channel']} provider_id={provider_id}")
+                # job may now legitimately wait for the client (accepted by provider)
+                if m.get("job_id"):
+                    try_transition(c, firm, m["job_id"], "awaiting_client", "system:comms", "comm_accepted")
+                if new_comm_status == "delivered":
+                    delivered += 1
+                else:
+                    accepted += 1
+        except Exception as ex:
+            attempts = (m["attempts"] or 0) + 1
+            new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
+            c.execute("UPDATE communications SET status=?, attempts=?, last_error=? WHERE id=?",
+                      (new_status, attempts, str(ex)[:300], m["id"]))
+            audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
+                  str(ex)[:200])
+            if new_status == "dead_letter":
+                dead += 1
+                # failure-driven escalation: job leaves awaiting_client back to staff attention
+                if m.get("job_id"):
+                    try_transition(c, firm, m["job_id"], "exceptions_open", "system:comms", "comm_dead_letter")
+                    audit(c, firm, m["job_id"], "system:comms", "comm_dead_letter_escalated", f"comm={m['id']}")
+        c.commit()
+    return {"processed": len(rows), "delivered": delivered, "provider_accepted": accepted,
+                           "dead_lettered": dead, "skipped_no_provider": skipped}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -2039,6 +2323,14 @@ class Handler(BaseHTTPRequestHandler):
                         "SELECT cl.* FROM clients cl JOIN user_clients uc ON uc.client_id=cl.id"
                         " WHERE cl.firm_id=? AND uc.user_id=? AND cl.active=1 ORDER BY cl.name", (firm, user["id"]))]
                 return self.send_json({"clients": rows})
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "clients" and parts[3] == "statutory-dates":
+                client = c.execute("SELECT * FROM clients WHERE id=? AND firm_id=?", (parts[2], firm)).fetchone()
+                if not client or not can_access_client(c, user, parts[2]):
+                    return self.send_json({"error": "client not found"}, 404)
+                rows = [dict(r) for r in c.execute(
+                    "SELECT kind,fy_start,date_value,scope_json,evidence_ref,reason,created_by,created_at"
+                    " FROM statutory_dates WHERE client_id=? AND firm_id=? ORDER BY kind,fy_start", (parts[2], firm))]
+                return self.send_json({"statutory_dates": rows})
             if parts == ["api", "jobs"]:
                 period = parse_qs(p.query).get("period", [None])[0]
                 sql = ("SELECT j.id,j.firm_id,j.client_id,j.period,j.status,j.due_date,j.human_interventions,"
@@ -2430,14 +2722,18 @@ class Handler(BaseHTTPRequestHandler):
                 cp_hash = checkpoint_hash_for(det["upto_id"], det["head_hash"], det["count"])
                 cid = str(uuid.uuid4())
                 _firm_count = c.execute("SELECT COUNT(*) n FROM audit_log WHERE firm_id=? AND id<=?", (firm, det["upto_id"])).fetchone()["n"]
-                c.execute("INSERT INTO audit_checkpoints(id,upto_audit_id,head_hash,entry_count,checkpoint_hash,created_by,firm_id,created_at,firm_count)"
-                          " VALUES(?,?,?,?,?,?,?,?,?)",
+                c.execute("INSERT INTO audit_checkpoints(id,upto_audit_id,head_hash,entry_count,checkpoint_hash,created_by,firm_id,created_at,firm_count,export_status)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,'pending')",
                           (cid, det["upto_id"], det["head_hash"], det["count"], cp_hash, actor, firm, created, _firm_count))
                 audit(c, firm, None, actor, "audit_checkpoint_created", f"upto={det['upto_id']} firm_count={_firm_count}")
                 c.commit()
+                _cp_row = c.execute("SELECT * FROM audit_checkpoints WHERE id=?", (cid,)).fetchone()
+                _exp_status, _exp_err = _apply_checkpoint_export(c, _cp_row)
+                c.commit()
                 return self.send_json({"checkpoint_id": cid, "upto_audit_id": det["upto_id"],
                                        "head_hash": det["head_hash"], "entry_count": _firm_count,
-                                       "checkpoint_hash": cp_hash, "chain_ok": det["ok"]}, 201)
+                                       "checkpoint_hash": cp_hash, "chain_ok": det["ok"],
+                                       "export_status": _exp_status, "export_error": _exp_err or None}, 201)
 
             if parts == ["api", "clients"]:
                 gstin = (data.get("gstin") or "").upper().strip()
@@ -2493,6 +2789,59 @@ class Handler(BaseHTTPRequestHandler):
                 audit(c, firm, None, actor, "legal_hold_changed", f"client={parts[2]} hold={hold}")
                 c.commit()
                 return self.send_json({"legal_hold": bool(hold)})
+
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "clients" and parts[3] == "statutory-dates":
+                # R10 corrective §6: authenticated CA-controlled statutory-date management.
+                # CA + fresh step-up + reason + supporting-evidence reference required;
+                # every record/correction is audited with actor, previous and new values.
+                if user["role"] != "ca":
+                    return self.send_json({"error": "CA only"}, 403)
+                client = c.execute("SELECT * FROM clients WHERE id=? AND firm_id=?", (parts[2], firm)).fetchone()
+                if not client:
+                    return self.send_json({"error": "client not found"}, 404)
+                kind = str(data.get("kind") or "").strip()
+                if kind not in STATUTORY_DATE_KINDS:
+                    return self.send_json({"error": f"kind must be one of {sorted(STATUTORY_DATE_KINDS)}", "code": "INVALID_KIND"}, 422)
+                _date_v = str(data.get("date") or "").strip()
+                try:
+                    _parsed = datetime.strptime(_date_v, "%Y-%m-%d").date()
+                except Exception:
+                    return self.send_json({"error": "date must be YYYY-MM-DD"}, 422)
+                if kind in STATUTORY_FY_KINDS:
+                    try:
+                        fy_start = int(data.get("fy_start"))
+                    except Exception:
+                        return self.send_json({"error": "fy_start (financial-year start year, e.g. 2023 for FY2023-24) required for this kind", "code": "FY_REQUIRED"}, 422)
+                    if not (2000 <= fy_start <= 2100):
+                        return self.send_json({"error": "fy_start out of range"}, 422)
+                else:
+                    fy_start = 0
+                reason = str(data.get("reason") or "").strip()
+                if len(reason) < 5:
+                    return self.send_json({"error": "reason (>=5 chars) required for statutory-date changes", "code": "REASON_REQUIRED"}, 422)
+                evidence_ref = str(data.get("evidence_ref") or "").strip()
+                if not evidence_ref:
+                    return self.send_json({"error": "evidence_ref (supporting evidence reference) required", "code": "EVIDENCE_REF_REQUIRED"}, 422)
+                if not _stepup_ok(c, user, data):
+                    audit(c, firm, None, actor, "statutory_date_rejected_no_stepup", f"client={parts[2]} kind={kind} fy={fy_start}")
+                    c.commit()
+                    return self.send_json({"error": "fresh step-up (password + TOTP/recovery) required for statutory-date changes", "code": "STEPUP_REQUIRED"}, 403)
+                _prev = c.execute("SELECT date_value FROM statutory_dates WHERE client_id=? AND fy_start=? AND kind=?",
+                                  (parts[2], fy_start, kind)).fetchone()
+                _prev_v = _prev["date_value"] if _prev else ""
+                _scope = data.get("scope") if isinstance(data.get("scope"), dict) else {}
+                c.execute("INSERT INTO statutory_dates(id,firm_id,client_id,fy_start,kind,date_value,scope_json,evidence_ref,reason,created_by,created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now'))"
+                          " ON CONFLICT(client_id,fy_start,kind) DO UPDATE SET date_value=excluded.date_value,"
+                          " scope_json=excluded.scope_json, evidence_ref=excluded.evidence_ref, reason=excluded.reason,"
+                          " created_by=excluded.created_by, created_at=datetime('now')",
+                          (str(uuid.uuid4()), firm, parts[2], fy_start, kind, _date_v,
+                           json.dumps(_scope), evidence_ref[:200], reason[:300], actor))
+                audit(c, firm, None, actor, "statutory_date_recorded",
+                      f"client={parts[2]} kind={kind} fy={fy_start} prev={_prev_v or 'none'} new={_date_v} evidence_ref={evidence_ref[:80]} reason={reason[:80]}")
+                c.commit()
+                return self.send_json({"recorded": True, "kind": kind, "fy_start": fy_start,
+                                       "date": _date_v, "previous": _prev_v or None}, 201)
 
             if parts == ["api", "admin", "destructive-preview"]:
                 if user["role"] != "ca":
@@ -2577,13 +2926,20 @@ class Handler(BaseHTTPRequestHandler):
                 endpoint = f"job:{jid}:{action}"
                 if idem_key:
                     req_hash = sha256_hex(json.dumps(data, sort_keys=True, default=str) + endpoint)
-                    hit = c.execute("SELECT * FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
-                                    (firm, idem_key, endpoint)).fetchone()
-                    if hit:
-                        if hit["request_hash"] != req_hash:
-                            return self.send_json({"error": "Idempotency-Key reused with different payload"}, 409)
+                    try:
+                        _idem_kind, _idem_row = _idem_claim(c, firm, idem_key, endpoint, req_hash)
+                    except IdempotencyUnavailable:
+                        # Fail BEFORE any side effect; nothing was executed, safe to retry.
+                        return self.send_json({"error": "idempotency store unavailable; no side effects were executed, safe to retry",
+                                                "code": "IDEMPOTENCY_UNAVAILABLE"}, 503)
+                    if _idem_kind == "conflict":
+                        return self.send_json({"error": "Idempotency-Key reused with different payload"}, 409)
+                    if _idem_kind == "pending":
+                        return self.send_json({"error": "request with this Idempotency-Key is already in progress (or crashed after committing); not re-executed",
+                                                "code": "IDEMPOTENCY_IN_PROGRESS"}, 409)
+                    if _idem_kind == "replay":
                         self._idem_replay = True
-                        return self.send_json(json.loads(hit["response_json"]))
+                        return self.send_json(json.loads(_idem_row["response_json"]))
                     self._idem_spec = (firm, idem_key, endpoint, req_hash)
 
                 # D-19 terminal-state guard: no endpoint may mutate a closed job,
@@ -2825,7 +3181,8 @@ class Handler(BaseHTTPRequestHandler):
                             if _err:
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
                             _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date",
-                                                  "cancellation_order_date", "cancellation_effective_date", "revocation_order_date") if data.get(k) is not None}
+                                                  "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
+                                                  "filing_date", "acknowledgement") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
                                               ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
@@ -2933,7 +3290,8 @@ class Handler(BaseHTTPRequestHandler):
                             if _err:
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
                             _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date",
-                                                  "cancellation_order_date", "cancellation_effective_date", "revocation_order_date") if data.get(k) is not None}
+                                                  "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
+                                                  "filing_date", "acknowledgement") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor,
                                               invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
@@ -3149,22 +3507,47 @@ class Handler(BaseHTTPRequestHandler):
                     if not approval or approval["invalidated_at"]:
                         return self.send_json({"error": "approval snapshot missing/invalidated; re-approval required", "code": "APPROVAL_INVALIDATED"}, 409)
                     _invalid_ev = _invalid_verified_evidence(c, firm, jid)
-                    # R10 corrective §2: ALWAYS re-evaluate at the ACTUAL filing date
-                    # before committing (CA may supply filing_date; default today IST).
+                    # R10 corrective §2/§3: ALWAYS re-evaluate at the ACTUAL filing date
+                    # before committing. A user-entered filing_date is NEVER accepted
+                    # at face value: it is used only when bound to a verified filing
+                    # receipt (FILING_RECEIPT evidence: integrity-verified AND CA
+                    # substantively reviewed, meta filing_date + acknowledgement
+                    # matching this filing). Otherwise the system recording date
+                    # (today IST) is used and the unverified date is ignored/audited —
+                    # a backdated entry cannot move evaluation before a cutoff.
                     # Approval used the intended due date; a filing after a statutory
                     # cutoff must drop affected ITC to ₹0, invalidate approval and
                     # reopen the job — never record the filing on stale amounts.
-                    _filing_date = str(data.get("filing_date") or _today_ist().isoformat())
-                    try:
-                        datetime.strptime(_filing_date, "%Y-%m-%d")
-                    except Exception:
-                        return self.send_json({"error": "filing_date must be YYYY-MM-DD"}, 422)
+                    _filing_date = _today_ist().isoformat()
+                    _filing_basis = "recorded_today_system_date"
+                    _supplied_date = str(data.get("filing_date") or "").strip()
+                    if _supplied_date:
+                        _receipt_ok = False
+                        _rid = str(data.get("filing_receipt_evidence_id") or "")
+                        _rdoc = c.execute("SELECT * FROM evidence_documents WHERE id=? AND job_id=? AND firm_id=?",
+                                          (_rid, jid, firm)).fetchone() if _rid else None
+                        if _rdoc and _rdoc["purpose"] == "FILING_RECEIPT" and _evidence_doc_valid(c, _rdoc) \
+                                and _rdoc["substantive_verified_at"]:
+                            try:
+                                _rmeta = json.loads(_rdoc["meta_json"] or "{}")
+                            except Exception:
+                                _rmeta = {}
+                            if _rmeta.get("filing_date") == _supplied_date and _rmeta.get("acknowledgement") == ack:
+                                _receipt_ok = True
+                        if _receipt_ok:
+                            _filing_date = _supplied_date
+                            _filing_basis = "verified_filing_receipt"
+                        else:
+                            audit(c, firm, jid, actor, "filing_date_unverified_ignored",
+                                  f"supplied={_supplied_date} receipt_valid={_receipt_ok}")
                     try:
                         _snap_summary = json.loads(approval["summary_snapshot"] or "{}")
                     except Exception:
                         _snap_summary = {}
+                    _before_snap = _eligibility_snapshot(c, jid)
                     try:
-                        _run_reconciliation(c, firm, jid, actor, return_filing_date=_filing_date)
+                        _run_reconciliation(c, firm, jid, actor, return_filing_date=_filing_date,
+                                            filing_date_basis=_filing_basis)
                     except Exception as _rex:
                         c.rollback()
                         audit(c, firm, jid, actor, "filing_reconciliation_rerun_failed", str(_rex)[:200])
@@ -3175,7 +3558,13 @@ class Handler(BaseHTTPRequestHandler):
                         _new_summary = json.loads(_new_srow["summary"]) if _new_srow else {}
                     except Exception:
                         _new_summary = {}
-                    _cutoff_drift = (_new_summary.get("claim_ready_amount") != _snap_summary.get("claim_ready_amount"))
+                    # Invoice-level comparison (corrective §4): ANY invoice whose
+                    # deadline/basis/exception/blockers/claim-ready changed drifts,
+                    # even if the aggregate total coincidentally stays the same.
+                    _after_snap = _eligibility_snapshot(c, jid)
+                    _changed_keys = sorted(k for k in set(_before_snap) | set(_after_snap)
+                                           if _before_snap.get(k) != _after_snap.get(k))
+                    _cutoff_drift = bool(_changed_keys)
                     if _invalid_ev or _cutoff_drift:
                         c.execute("UPDATE approvals SET invalidated_at=datetime('now') WHERE id=?", (approval["id"],))
                         try_transition(c, firm, jid, "awaiting_review", actor,
@@ -3187,8 +3576,8 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": "evidence supporting the approved package is missing/altered at filing time; approval invalidated and reconciliation refreshed",
                                                 "code": "EVIDENCE_INVALID_AT_FILING", "invalid_evidence": _invalid_ev}, 409)
                         audit(c, firm, jid, actor, "approval_invalidated",
-                              f"actual filing date {_filing_date} beyond a Section 16 cutoff: claim_ready {_snap_summary.get('claim_ready_amount')} -> {_new_summary.get('claim_ready_amount')}")
-                        audit(c, firm, jid, actor, "filing_rejected_cutoff_passed", f"filing_date={_filing_date}")
+                              f"actual filing date {_filing_date} ({_filing_basis}) beyond a Section 16 cutoff: claim_ready {_snap_summary.get('claim_ready_amount')} -> {_new_summary.get('claim_ready_amount')}; changed_invoices={len(_changed_keys)} e.g. {_changed_keys[:3]}")
+                        audit(c, firm, jid, actor, "filing_rejected_cutoff_passed", f"filing_date={_filing_date} basis={_filing_basis} changed={len(_changed_keys)}")
                         c.commit()
                         return self.send_json({"error": "actual filing date is beyond a Section 16 statutory cutoff for approved ITC; approval invalidated and reconciliation refreshed at the filing date",
                                                 "code": "FILING_DATE_CUTOFF_PASSED", "filing_date": _filing_date,
@@ -3214,25 +3603,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "not found"}, 404)
         finally:
             if getattr(self, "_idem_spec", None) and getattr(self, "_captured", None) and not getattr(self, "_idem_replay", False):
-                # R10 corrective: retry the idempotency record on transient DB locks.
-                # Losing this row silently breaks exactly-once semantics (a retry then
-                # re-executes side effects), so busy/locked failures are retried with
-                # rollback instead of being swallowed on the first attempt.
+                # The placeholder claim already prevents any re-execution; record the
+                # completed response into it (retried on transient locks). Ultimate
+                # persistence failure is AUDITED explicitly, never silent (corrective §13).
                 firm_id, key, endpoint, req_hash = self._idem_spec
                 code, obj = self._captured
-                for _attempt in range(8):
+                if not _idem_complete(c, firm_id, key, endpoint, req_hash, json.dumps(obj)):
                     try:
-                        c.execute("INSERT OR IGNORE INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
-                                  (firm_id, key, endpoint, req_hash, json.dumps(obj)))
+                        audit(c, firm_id, None, "system:idempotency", "idempotency_persistence_failed",
+                              f"endpoint={endpoint} key={key} placeholder_prevents_reexecution=1")
                         c.commit()
-                        break
                     except Exception:
-                        try:
-                            c.rollback()
-                        except Exception:
-                            pass
-                        if _attempt < 7:
-                            time.sleep(0.05 * (_attempt + 1))
+                        pass
             c.close()
 
     def _reset_request(self, c, data):
@@ -3311,108 +3693,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({"reset": True})
 
     def _process_queue(self, c, user, data):
-        """Outbound delivery via provider-independent adapters. A configured
-        provider URL receives a signed POST; no provider configured means the
-        message honestly stays queued (not marked sent/delivered)."""
-        firm, actor = user["firm_id"], f"{user['name']} <{user['email']}>"
-        limit = min(int(data.get("limit") or 10), 50)
-        # stale claim recovery (>10 min in processing -> back to queued)
-        c.execute("UPDATE communications SET status='queued', claim_token='' WHERE firm_id=? AND status='processing'"
-                  " AND claimed_at < datetime('now','-10 minutes')", (firm,))
-        c.commit()
-        # atomic claim: select+mark processing under BEGIN IMMEDIATE so concurrent
-        # workers can never dispatch the same communication twice (R4 s.7)
-        claim_token = uuid.uuid4().hex
-        c.execute("BEGIN IMMEDIATE")
-        cand_ids = [r["id"] for r in c.execute(
-            "SELECT cm.id FROM communications cm LEFT JOIN jobs j ON j.id=cm.job_id"
-            " WHERE cm.firm_id=? AND cm.status IN ('queued','failed') ORDER BY cm.created_at LIMIT ?", (firm, limit))]
-        for _cid in cand_ids:
-            c.execute("UPDATE communications SET status='processing', claim_token=?, claimed_at=datetime('now') WHERE id=? AND status IN ('queued','failed')",
-                      (claim_token, _cid))
-        c.commit()
-        rows = [dict(r) for r in c.execute(
-            "SELECT cm.*, j.client_id FROM communications cm LEFT JOIN jobs j ON j.id=cm.job_id"
-            " WHERE cm.firm_id=? AND cm.claim_token=? ORDER BY cm.created_at", (firm, claim_token))]
-        delivered = accepted = dead = skipped = 0
-        for m in rows:
-            # Jobless account-security messages (password/MFA reset, job_id='')
-            # are firm-scoped already; the client-access check applies only to
-            # job-bound client communications (R10 corrective §5).
-            if m.get("client_id") and not can_access_client(c, user, m["client_id"]):
-                c.execute("UPDATE communications SET status='queued', claim_token='' WHERE id=?", (m["id"],))
-                c.commit()
-                continue
-            url = PROVIDER_URLS.get(m["channel"], "")
-            if not url or not PROVIDER_SECRET:
-                skipped += 1
-                c.execute("UPDATE communications SET status='queued', claim_token='', claimed_at='' WHERE id=?", (m["id"],))
-                c.commit()
-                continue
-            _send_body = m["body"]
-            if "ENC1:" in (m["body"] or ""):
-                # Decrypt ONLY in memory, immediately before provider delivery;
-                # the stored outbox body remains ciphertext. Undecryptable or
-                # expired/consumed tokens fail closed: nothing is sent.
-                _tok = _decrypt_reset_token_from_body(m["body"])
-                _pr = c.execute("SELECT * FROM password_resets WHERE token_hash=?",
-                                (sha256_hex(_tok),)).fetchone() if _tok else None
-                if not (_pr and not _pr["used_at"] and _pr["expires_at"] >= utcnow().strftime("%Y-%m-%d %H:%M:%S")):
-                    attempts = (m["attempts"] or 0) + 1
-                    new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
-                    c.execute("UPDATE communications SET status=?, attempts=?, claim_token='',"
-                              " last_error='reset delivery refused: payload undecryptable or token expired/consumed (fail closed, nothing sent)' WHERE id=?",
-                              (new_status, attempts, m["id"]))
-                    audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
-                          "reset payload undecryptable/expired; not dispatched")
-                    if new_status == "dead_letter":
-                        dead += 1
-                    c.commit()
-                    continue
-                _send_body = ("Use this single-use password reset token within "
-                              f"{RESET_TOKEN_TTL_MINUTES} minutes: {_tok}")
-            payload = json.dumps({"comm_id": m["id"], "channel": m["channel"], "to": m["to_addr"],
-                                  "subject": m["subject"], "body": _send_body}).encode()
-            sig = hmac.new(PROVIDER_SECRET.encode(), payload, hashlib.sha256).hexdigest()
-            req = urllib.request.Request(url, data=payload, method="POST",
-                                         headers={"Content-Type": "application/json", "X-Signature": sig,
-                                                  "Idempotency-Key": m["id"]})  # stable across retries: provider dedupes
-            try:
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    resp_body = resp.read().decode(errors="ignore")
-                    try:
-                        parsed = json.loads(resp_body or "{}")
-                    except Exception:
-                        parsed = {}
-                    provider_id = parsed.get("id", "")
-                    p_status = str(parsed.get("status", "")).lower()
-                    new_comm_status = "delivered" if p_status == "delivered" else "provider_accepted"
-                    c.execute("UPDATE communications SET status=?, attempts=attempts+1, provider_message_id=?, last_error='' WHERE id=?",
-                              (new_comm_status, str(provider_id), m["id"]))
-                    audit(c, firm, m["job_id"], actor, f"comm_{new_comm_status}", f"{m['channel']} provider_id={provider_id}")
-                    # job may now legitimately wait for the client (accepted by provider)
-                    if m.get("job_id"):
-                        try_transition(c, firm, m["job_id"], "awaiting_client", "system:comms", "comm_accepted")
-                    if new_comm_status == "delivered":
-                        delivered += 1
-                    else:
-                        accepted += 1
-            except Exception as ex:
-                attempts = (m["attempts"] or 0) + 1
-                new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
-                c.execute("UPDATE communications SET status=?, attempts=?, last_error=? WHERE id=?",
-                          (new_status, attempts, str(ex)[:300], m["id"]))
-                audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
-                      str(ex)[:200])
-                if new_status == "dead_letter":
-                    dead += 1
-                    # failure-driven escalation: job leaves awaiting_client back to staff attention
-                    if m.get("job_id"):
-                        try_transition(c, firm, m["job_id"], "exceptions_open", "system:comms", "comm_dead_letter")
-                        audit(c, firm, m["job_id"], "system:comms", "comm_dead_letter_escalated", f"comm={m['id']}")
-            c.commit()
-        return self.send_json({"processed": len(rows), "delivered": delivered, "provider_accepted": accepted,
-                               "dead_lettered": dead, "skipped_no_provider": skipped})
+        """API-triggered dispatch (manual path). The scheduler worker calls the
+        same process_communications core automatically (corrective §8)."""
+        result = process_communications(c, user["firm_id"], f"{user['name']} <{user['email']}>",
+                                        limit=min(int(data.get("limit") or 10), 50), access_user=user)
+        return self.send_json(result)
 
     def _resolve_webhook_secret(self, c, firm_id):
         """Credential resolution (R10 corrective §6):
@@ -3439,14 +3724,28 @@ class Handler(BaseHTTPRequestHandler):
         return bool(sig) and secrets.compare_digest(sig, expected)
 
     def _webhook_claim(self, c, provider, firm_id, event_id, callback_type):
-        """R10 §14: atomic exact-equality dedupe claim in a dedicated table
-        (unique provider+tenant+event+type). Returns True if claimed first."""
-        try:
-            c.execute("INSERT INTO webhook_events(provider,firm_id,event_id,callback_type,created_at)"
-                      " VALUES(?,?,?,?,datetime('now'))", (provider or "webhook", firm_id or "", str(event_id), callback_type))
-            return True
-        except Exception:
-            return False
+        """R10 §14 + corrective §9: atomic exact-equality dedupe claim. ONLY a
+        unique-constraint conflict means 'duplicate' (False). Transient DB locks
+        are retried briefly; any other failure raises WebhookClaimUnavailable so
+        the caller returns 503 and the provider can safely retry — a genuine
+        event is never silently dropped as a false duplicate."""
+        for _attempt in range(5):
+            try:
+                c.execute("INSERT INTO webhook_events(provider,firm_id,event_id,callback_type,created_at)"
+                          " VALUES(?,?,?,?,datetime('now'))", (provider or "webhook", firm_id or "", str(event_id), callback_type))
+                return True
+            except sqlite3.IntegrityError as ex:
+                if "UNIQUE" in str(ex).upper():
+                    return False
+                raise WebhookClaimUnavailable(str(ex))
+            except sqlite3.OperationalError:
+                try:
+                    c.rollback()
+                except Exception:
+                    pass
+                if _attempt < 4:
+                    time.sleep(0.1 * (_attempt + 1))
+        raise WebhookClaimUnavailable("dedupe store busy after retries")
 
     def _webhook_delivery(self, c, data):
         """Provider delivery-status callback (HMAC-verified against the
@@ -3471,7 +3770,16 @@ class Handler(BaseHTTPRequestHandler):
             audit(c, "webhook", None, "provider-webhook", "webhook_signature_failed", "delivery")
             c.commit()
             return self.send_json({"error": "invalid webhook signature"}, 401)
-        if not self._webhook_claim(c, str(data.get("provider") or "delivery"), firm_id, event_id, "delivery_callback"):
+        try:
+            _claimed = self._webhook_claim(c, str(data.get("provider") or "delivery"), firm_id, event_id, "delivery_callback")
+        except WebhookClaimUnavailable as _ex:
+            try:
+                audit(c, firm_id, comm["job_id"], "provider-webhook", "webhook_claim_unavailable", f"delivery {_ex}")
+                c.commit()
+            except Exception:
+                pass  # store is locked/busy by definition here; the 503 below is the signal
+            return self.send_json({"error": "temporary dedupe-store failure; safe to retry", "code": "WEBHOOK_CLAIM_UNAVAILABLE"}, 503)
+        if not _claimed:
             return self.send_json({"duplicate_event": True})
         if status == "delivered":
             c.execute("UPDATE communications SET status='delivered', last_error='' WHERE id=?", (comm_id,))
@@ -3565,7 +3873,16 @@ class Handler(BaseHTTPRequestHandler):
                 if att.get("sha256") and att["sha256"] != actual_sha:
                     return self.send_json({"error": "attachment sha256 mismatch", "code": "ATTACHMENT_HASH_MISMATCH"}, 422)
                 _decoded.append((att, raw, att_ext))
-        if not self._webhook_claim(c, str(data.get("provider") or "webhook"), firm_id, event_id, "inbound"):
+        try:
+            _claimed = self._webhook_claim(c, str(data.get("provider") or "webhook"), firm_id, event_id, "inbound")
+        except WebhookClaimUnavailable as _ex:
+            try:
+                audit(c, firm_id, job_id, "provider-webhook", "webhook_claim_unavailable", f"inbound {_ex}")
+                c.commit()
+            except Exception:
+                pass
+            return self.send_json({"error": "temporary dedupe-store failure; safe to retry", "code": "WEBHOOK_CLAIM_UNAVAILABLE"}, 503)
+        if not _claimed:
             return self.send_json({"duplicate_event": True, "resolved": 0})
         # store actual attachment bytes when supplied (server-side hash); metadata-only otherwise
         stored_ids = []
@@ -3612,11 +3929,16 @@ class Handler(BaseHTTPRequestHandler):
             c.commit()
             return self.send_json({"error": "too many failed attempts; try again later"}, 429)
         u = c.execute("SELECT * FROM users WHERE email=?", (email,)).fetchone()
-        # R10 §10: always perform equivalent KDF work (dummy hash for unknown
-        # accounts) so failure timing does not reveal account existence.
-        _stored = u["password_hash"] if u else DUMMY_HASH
-        pw_ok = bool(u and u["password_hash"] and verify_password(pw, _stored)) if u else (verify_password(pw, _stored) and False)
+        # R10 §10 + corrective §10: EVERY failure path performs ~600k KDF work —
+        # dummy hash for unknown/empty-hash accounts, stored-hash verify for real
+        # accounts, topped up to 600k for legacy/sub-current hashes.
+        _has_hash = bool(u and u["password_hash"])
+        _check_hash = u["password_hash"] if _has_hash else DUMMY_HASH
+        _performed = _kdf_iterations(_check_hash)
+        _verified = verify_password(pw, _check_hash)
+        pw_ok = bool(_has_hash and _verified)
         if not pw_ok:
+            _equalise_failed_login_kdf(pw, _performed)
             self._record_attempt(c, email, 0, ip)
             audit(c, u["firm_id"] if u else "auth-unknown", None, email, "login_failed", f"ip={ip}")
             c.commit()
@@ -3679,7 +4001,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         p = urlparse(self.path)
         parts = [x for x in p.path.split("/") if x]
-        _n = int(self.headers.get("Content-Length") or 0)
+        # R10 corrective §11: bound DELETE bodies exactly like POST — reject an
+        # oversized declared length BEFORE reading/authenticating, close safely.
+        try:
+            _n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            self.close_connection = True
+            return self.send_json({"error": "invalid Content-Length"}, 400)
+        if _n < 0 or _n > MAX_BODY_BYTES:
+            self.close_connection = True
+            return self.send_json({"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}, 413)
         _raw = self.rfile.read(_n) if _n else b"{}"
         try:
             data = json.loads(_raw or b"{}")
@@ -3737,46 +4068,117 @@ def new_status(c, jid):
     return r["status"] if r else None
 
 
+def dispatch_communications_once(c, limit_per_firm=50):
+    """Automated worker dispatch (R10 corrective §8): process queued/failed
+    communications for EVERY firm without any manual API trigger. This is the
+    exact entry the scheduler loop calls each tick; the manual
+    /api/comms/process-queue route shares the same core."""
+    firms = [r["firm_id"] for r in c.execute(
+        "SELECT DISTINCT firm_id FROM communications WHERE status IN ('queued','failed','processing')")]
+    totals = {"processed": 0, "delivered": 0, "provider_accepted": 0, "dead_lettered": 0, "skipped_no_provider": 0}
+    for _firm in firms:
+        _res = process_communications(c, _firm, "system:scheduler", limit=limit_per_firm, access_user=None)
+        for _k in totals:
+            totals[_k] += int(_res.get(_k) or 0)
+    return totals
+
+
+def _export_checkpoint_row(c, cp):
+    """Attempt ONE external export of a checkpoint row; update its export state.
+    Returns (status, error). Status is 'exported' ONLY when the external file
+    was actually written; in-DB checkpoints alone never count as exported."""
+    _cp_dir = os.environ.get("GST_CHECKPOINT_DIR", "")
+    if not _cp_dir:
+        return "not_configured", "GST_CHECKPOINT_DIR not configured"
+    try:
+        _resolved = os.path.realpath(_cp_dir)
+        _db_dir = os.path.dirname(os.path.realpath(DB_PATH))
+        if _resolved == _db_dir or _resolved.startswith(_db_dir + os.sep):
+            return "failed", "checkpoint dir inside DB directory refused"
+        os.makedirs(_resolved, exist_ok=True)
+        _created = cp["created_at"] or ""
+        _cp_file = os.path.join(_resolved, f"checkpoint-{_created.replace(':', '').replace(' ', 'T')}.json")
+        with open(_cp_file, "w") as _f:
+            json.dump({"upto_id": cp["upto_audit_id"], "head_hash": cp["head_hash"],
+                       "count": cp["entry_count"], "checkpoint_hash": cp["checkpoint_hash"],
+                       "created_at": _created}, _f, indent=2)
+        return "exported", ""
+    except Exception as ex:
+        return "failed", str(ex)[:200]
+
+
+def _apply_checkpoint_export(c, cp):
+    """Export one checkpoint and persist its export state + audit the outcome."""
+    _status, _err = _export_checkpoint_row(c, dict(cp))
+    c.execute("UPDATE audit_checkpoints SET export_status=?, export_error=?, exported_at="
+              "CASE WHEN ?='exported' THEN datetime('now') ELSE exported_at END WHERE id=?",
+              (_status, _err, _status, cp["id"]))
+    if _status == "exported":
+        audit(c, "system", None, "system:scheduler", "audit_checkpoint_exported", f"checkpoint={cp['id']}")
+    elif _status == "failed":
+        audit(c, "system", None, "system:scheduler", "audit_checkpoint_export_failed",
+              f"checkpoint={cp['id']} error={_err[:160]} (will retry next tick)")
+    return _status, _err
+
+
+def retry_checkpoint_exports(c, limit=5):
+    """Retry pending/failed external exports (R10 corrective §12). Runs every
+    scheduler tick independent of the 24h new-checkpoint throttle, so an
+    internal checkpoint can never suppress retry of its external export."""
+    rows = [dict(r) for r in c.execute(
+        "SELECT * FROM audit_checkpoints WHERE export_status IN ('pending','failed') ORDER BY created_at LIMIT ?", (limit,))]
+    done = 0
+    for _cp in rows:
+        _apply_checkpoint_export(c, _cp)
+        done += 1
+    if rows:
+        c.commit()
+    return done
+
+
+def _scheduler_tick(c):
+    """One automated scheduler pass (R10 corrective §8/§12): period jobs,
+    recovery, retention, orphan sweep, AUTOMATED communication dispatch
+    (jobless account-security messages included), checkpoint export retry,
+    then daily checkpoint creation + immediate export attempt."""
+    migrate(c)
+    ensure_period_jobs(c, current_period())
+    recover_interrupted(c, actor="system:scheduler")
+    retention_sweep(c)
+    sweep_orphan_imports(c)
+    c.commit()
+    dispatch_communications_once(c)
+    retry_checkpoint_exports(c)
+    for _job in c.execute("SELECT DISTINCT firm_id,job_id FROM exceptions WHERE status='open' AND (ai_explanation='' OR ai_explanation IS NULL) LIMIT 20"):
+        enrich_exceptions(c, _job["firm_id"], _job["job_id"], actor="system:scheduler")
+    c.commit()
+    last = c.execute("SELECT created_at FROM audit_checkpoints ORDER BY created_at DESC LIMIT 1").fetchone()
+    if not last or last["created_at"] < (utcnow() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"):
+        det = verify_chain_detailed(c)
+        created = utcnow().strftime("%Y-%m-%d %H:%M:%S")
+        cp_hash = checkpoint_hash_for(det["upto_id"], det["head_hash"], det["count"])
+        _cp_id = str(uuid.uuid4())
+        c.execute("INSERT INTO audit_checkpoints(id,upto_audit_id,head_hash,entry_count,checkpoint_hash,created_by,firm_id,created_at,firm_count,export_status)"
+                  " VALUES(?,?,?,?,?,?,?,?,0,'pending')",
+                  (_cp_id, det["upto_id"], det["head_hash"], det["count"], cp_hash, "system:scheduler", "system", created))
+        audit(c, "system", None, "system:scheduler", "audit_checkpoint_created", f"upto={det['upto_id']}")
+        c.commit()
+        _cp_row = c.execute("SELECT * FROM audit_checkpoints WHERE id=?", (_cp_id,)).fetchone()
+        _apply_checkpoint_export(c, _cp_row)
+        c.commit()
+
+
 def _scheduler_loop(interval_seconds=300):
-    """Recurring automation (R3 s.11): ensure current-period jobs exist, recover
-    interrupted reconciliations, and create a daily audit checkpoint."""
+    """Recurring automation (R3 s.11 + R10 corrective §8): each tick runs
+    _scheduler_tick — including automated outbox dispatch so password/MFA-reset
+    messages are delivered without any manual queue trigger."""
     import threading as _t
     def run():
         while True:
             _t.Event().wait(interval_seconds)
             c = conn()
             try:
-                migrate(c)
-                ensure_period_jobs(c, current_period())
-                recover_interrupted(c, actor="system:scheduler")
-                retention_sweep(c)
-                sweep_orphan_imports(c)
-                c.commit()
-                for _job in c.execute("SELECT DISTINCT firm_id,job_id FROM exceptions WHERE status='open' AND (ai_explanation='' OR ai_explanation IS NULL) LIMIT 20"):
-                    enrich_exceptions(c, _job["firm_id"], _job["job_id"], actor="system:scheduler")
-                c.commit()
-                last = c.execute("SELECT created_at FROM audit_checkpoints ORDER BY created_at DESC LIMIT 1").fetchone()
-                if not last or last["created_at"] < (utcnow() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"):
-                    det = verify_chain_detailed(c)
-                    created = utcnow().strftime("%Y-%m-%d %H:%M:%S")
-                    cp_hash = checkpoint_hash_for(det["upto_id"], det["head_hash"], det["count"])
-                    c.execute("INSERT INTO audit_checkpoints(id,upto_audit_id,head_hash,entry_count,checkpoint_hash,created_by,firm_id,created_at,firm_count)"
-                              " VALUES(?,?,?,?,?,?,?,?,0)",
-                              (str(uuid.uuid4()), det["upto_id"], det["head_hash"], det["count"], cp_hash, "system:scheduler", "system", created))
-                    audit(c, "system", None, "system:scheduler", "audit_checkpoint_created", f"upto={det['upto_id']}")
-                    c.commit()
-                    # external checkpoint export (R10 §15): retained OUTSIDE the DB directory
-                    _cp_dir = os.environ.get("GST_CHECKPOINT_DIR", "")
-                    if _cp_dir:
-                        _cp_resolved = os.path.realpath(_cp_dir)
-                        _db_dir = os.path.dirname(os.path.realpath(DB_PATH))
-                        if _cp_resolved != _db_dir and not _cp_resolved.startswith(_db_dir + os.sep):
-                            os.makedirs(_cp_resolved, exist_ok=True)
-                            _cp_file = os.path.join(_cp_resolved, f"checkpoint-{created.replace(':', '').replace(' ', 'T')}.json")
-                            with open(_cp_file, "w") as _f:
-                                json.dump({"upto_id": det["upto_id"], "head_hash": det["head_hash"],
-                                           "count": det["count"], "checkpoint_hash": cp_hash,
-                                           "created_at": created}, _f, indent=2)
+                _scheduler_tick(c)
             except Exception:
                 try:
                     c.rollback()

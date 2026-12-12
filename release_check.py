@@ -44,6 +44,11 @@ def evaluate(p):
     reviews = (p.get("required_pull_request_reviews") or {}).get("required_approving_review_count") or 0
     if reviews < 1:
         problems.append(f"required approving reviews = {reviews} (< 1)")
+    _prr = p.get("required_pull_request_reviews") or {}
+    if not _prr.get("dismiss_stale_reviews"):
+        problems.append("dismiss_stale_reviews is disabled (approvals survive new pushes)")
+    if not _prr.get("require_last_push_approval"):
+        problems.append("require_last_push_approval is disabled (latest push lacks approval)")
     if not (p.get("enforce_admins") or {}).get("enabled"):
         problems.append("enforce_admins is disabled (administrators can bypass)")
     if (p.get("allow_force_pushes") or {}).get("enabled"):

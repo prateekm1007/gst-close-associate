@@ -64,9 +64,12 @@ changes require cited authority. 6.3 No expansion (TDS/ITR/new professions)
 until the Phase 7 real-world gate passes.
 6.4 (R10) Releases reach `main` ONLY through a pull request from the release
 branch with mandatory CI checks green and at least one independent approving
-review; direct pushes/fast-forwards to `main` are prohibited, administrator
-enforcement is on, and `release_check.py` verifies the live protection rules
-(checks, reviews, enforce_admins, no force-push/delete) before release.
+review OF THE FINAL HEAD; direct pushes/fast-forwards to `main` are prohibited,
+administrator enforcement is on, stale approvals are dismissed on new pushes
+(`dismiss_stale_reviews` + `require_last_push_approval`), and `release_check.py`
+verifies the live protection rules (checks, reviews incl. stale-dismissal,
+enforce_admins, no force-push/delete) before release. The committed
+`branch_protection_export.json` is the re-exported evidence snapshot.
 
 ## Article 7 — Statutory retention (Section 36)
 7.1 Records (invoices, evidence, workpapers, imported originals, filing
@@ -76,7 +79,12 @@ annual-return DUE date for the relevant financial year — exact calendar date
 `ANNUAL_RETURN_DUE_DATES` (incl. s.44 extensions: FY2017-18→07-02-2020,
 FY2018-19→31-12-2020, FY2019-20→31-03-2021, FY2020-21→28-02-2022; otherwise
 31 December following the FY, Rule 80) or the client's stored due date.
-DUE dates are stored separately from ACTUAL filing dates. Deletion is allowed
+DUE dates are stored separately from ACTUAL filing dates. Statutory dates are
+PER-FY records (`statutory_dates`: annual-return due/filed by FY, proceedings
+final-disposal by FY, cancellation/revocation events), managed only through
+the authenticated CA + step-up API with reason + evidence reference; every
+record/correction is audited (actor, previous, new). A value for one FY never
+affects another FY's Section 16 or 36 calculation. Deletion is allowed
 only AFTER the deadline date has fully expired. 7.2 Proceedings/investigation
 proviso: the LATER of the normal deadline and one year after final disposal
 of the relevant appeal/revision/proceedings/investigation, and any document's
@@ -90,8 +98,15 @@ client deletion archives/soft-deletes the client — it never destroys records.
 8.1 Eligibility is evaluated per invoice against an EXPLICIT return-filing/
 evaluation date: at approval the intended statutory GSTR-3B due date for the
 claim period; at filing the ACTUAL filing date (re-evaluation inside the
-filing transaction). The tax-period end is never used as a filing-date proxy;
-when no evaluation date can be established, eligibility fails closed.
+filing transaction, compared INVOICE-BY-INVOICE — deadline, exception path,
+blockers, amount — never aggregate-only; any invoice-level eligibility change
+invalidates approval even if totals coincide). The tax-period end is never
+used as a filing-date proxy; when no evaluation date can be established,
+eligibility fails closed. A user-entered filing date is NEVER proof of actual
+filing: it is honoured only when bound to a verified FILING_RECEIPT
+(integrity-verified + CA-substantively-reviewed document whose metadata
+matches the job filing + acknowledgement); otherwise the system recording
+date is used and the unverified date is ignored and audited.
 8.2 Section 16(4) deadline: 30 November following the invoice's financial
 year or the relevant annual-return furnishing date, whichever is earlier
 (`gst_engine.s16_deadline`). Time-expired or undated invoices carry the
@@ -102,10 +117,13 @@ does not depend on any product evidence document; the CA approval gate at
 filing remains the separate internal control. Provenance (filing-date basis,
 deadline, FY, window applied) is recorded per invoice.
 8.4 Section 16(6) applies only where availment was NOT restricted under
-s.16(4) on the cancellation ORDER date, and the return is filed within
+s.16(4) on the cancellation ORDER date, the INVOICE pertains to the period
+from the effective cancellation date through the revocation ORDER date, the
+claim return period overlaps that span, and the return is filed within
 window (i) the s.16(4) deadline or (ii) within 30 days after the revocation
-ORDER date for the cancellation-to-revocation period — whichever is later.
-Cancellation order date, effective cancellation date, revocation order date
+ORDER date — whichever is later. No fixed-day proxy may substitute for the
+statutory period. Cancellation order date, effective cancellation date
+(Section 29(2) permits retrospective specified dates), revocation order date
 and filing date are modelled separately; structured invoice-bound
 S16_EXCEPTION evidence (validated order metadata) plus separate CA
 substantive review are required product controls. Missing dates/evidence or
@@ -143,8 +161,12 @@ delivery over the configured provider connection (plaintext never persisted),
 and undecryptable/expired payloads fail closed with nothing sent. No reset
 token is created unless its delivery can be queued atomically in the same
 transaction (outbox capacity + encryption configured), so a created token can
-never silently supersede an earlier delivered one. 10.4 Login performs equivalent KDF work for
-unknown accounts (dummy hash); passwords use a versioned KDF format
+never silently supersede an earlier delivered one. 10.3b The scheduler worker
+dispatches the outbox AUTOMATICALLY every tick (same core as the manual route),
+including stale-claim recovery — account-security delivery must not depend on a
+manual CA trigger. 10.4 Login performs equivalent KDF work (~600k iterations)
+on EVERY failure path — unknown, legacy-hash, current and empty-hash accounts
+are topped up to the same work; passwords use a versioned KDF format
 (`v2$pbkdf2-sha256$<iters>$...`, 600,000 iterations) with legacy verification
 and transparent rehash on successful login.
 
@@ -173,7 +195,9 @@ ALL authentication for that firm — the global legacy secret never resurrects
 it; in production there is no global fallback at all (firms migrate to
 per-firm credentials first).
 12.3 Callback deduplication uses an atomic unique claim (provider, tenant,
-event, type) with exact equality — never substring/LIKE matching.
+event, type) with exact equality — never substring/LIKE matching. Only the
+unique-constraint conflict means duplicate; lock/IO failures surface as 503
+for provider retry, never as silent duplicate drops.
 
 ## Article 13 — Audit chain versioning
 13.1 New audit entries use chain_version 2 (canonical structured serialization
@@ -181,8 +205,15 @@ with unambiguous field boundaries); v1 pipe-format history stays verifiable
 and is never rewritten. 13.2 Checkpoints are exported to an independent
 location outside the DB directory (`GST_CHECKPOINT_DIR`) and verified by
 `audit_verify.py`; firm-facing responses expose firm-scoped counts only.
-13.3 The chain is tamper-evident; immutability/WORM is claimed only when
-genuinely used.
+13.2a Export STATE is recorded per checkpoint (`export_status/error/at`):
+pending/failed exports retry every scheduler tick until the external file is
+actually written; failures are audited; an internal SQLite checkpoint alone
+is never reported as external completion. 13.3 The chain is tamper-evident;
+immutability/WORM is claimed only when genuinely used.
+13.4 Idempotency claims are durable BEFORE side effects (placeholder row
+committed at claim time; persistent store failure rejects the request with
+503 before executing anything; completions update the placeholder with
+retry and explicit audit on ultimate failure). Replays never re-execute.
 
 ## Article 14 — Supply chain
 14.1 GitHub Actions are pinned to immutable commit SHAs. 14.2 Dependabot

@@ -159,47 +159,76 @@ class TestS16TimeLimitUnit(unittest.TestCase):
 
     # -- 16(6) cancellation/revocation --------------------------------------
     def _s16_6_kw(self, inv_date, **over):
+        # Default scenario: invoice 2024-08-15 (FY23-24, 16(4) deadline 2024-11-30);
+        # cancellation ORDER 2024-06-10 (not restricted then), effective same day,
+        # revocation ORDER 2026-12-01. Invoice lies inside [effective, revocation].
         b = self._row("S16-6", inv_date)
         key = e.match_key(b)
-        kw = {"cancellation_order_date": "2023-10-05", "cancellation_effective_date": "2023-10-05",
-              "revocation_order_date": "2024-02-10", "s16_exception_keys": {key}}
+        kw = {"cancellation_order_date": "2024-06-10", "cancellation_effective_date": "2024-06-10",
+              "revocation_order_date": "2026-12-01", "s16_exception_keys": {key}}
         kw.update(over)
         return kw
 
     def test_s16_6_revocation_window_30_days_boundary(self):
-        # Invoice FY2022-23 (2022-06-15): 16(4) deadline 2023-11-30. Cancellation
-        # order 2023-10-05 (availment NOT restricted then: order <= deadline).
-        # Revoked 2024-02-10 -> window (ii) ends 2024-03-11 (30 days after order).
-        # Filed within window (2024-03-11, inclusive) with evidenced+CA-reviewed
-        # S16_EXCEPTION key -> eligible via 16(6)(ii).
-        kw = self._s16_6_kw("2022-06-15")
-        res, _, s = self._run("2022-06-15", "2024-03-11", inv="S16-6", claim_period="2024-02", **kw)
+        # Window (ii) ends 30 days after the revocation ORDER (2026-12-01 -> 2026-12-31).
+        kw = self._s16_6_kw("2024-08-15")
+        res, _, s = self._run("2024-08-15", "2026-12-31", inv="S16-6", claim_period="2026-11", **kw)
         self.assertEqual(s["claim_ready_amount"], "1800.00")
         self.assertEqual(res["eligibility"]["s16"].get("exception_applied"), "s16_6_revocation_window")
         self.assertTrue(res["eligibility"]["s16"]["not_restricted_on_cancellation_order_date"])
-        # 31st day after revocation order -> outside window (ii), past 16(4) too.
-        _, _, s2 = self._run("2022-06-15", "2024-03-12", inv="S16-6", claim_period="2024-02", **kw)
+        self.assertTrue(res["eligibility"]["s16"]["invoice_in_cancellation_period"])
+        # Filing ON the revocation order date is inside the window; day 31 is outside.
+        _, _, s_on = self._run("2024-08-15", "2026-12-01", inv="S16-6", claim_period="2026-11", **kw)
+        self.assertEqual(s_on["claim_ready_amount"], "1800.00")
+        _, _, s2 = self._run("2024-08-15", "2027-01-01", inv="S16-6", claim_period="2026-11", **kw)
         self.assertEqual(s2["claim_ready_amount"], "0.00")
 
+    def test_s16_6_long_period_and_retrospective_effective_date(self):
+        # No fixed-day cap: effective 2020-01-01 (RETROSPECTIVE vs order 2020-06-01,
+        # permitted by s.29(2)), revocation 2026-12-01 (~7-year span). Invoice
+        # 2020-03-15 (FY19-20, deadline 2020-11-30; order before deadline) inside
+        # the period, filed 2026-12-20 within revocation+30 -> eligible.
+        kw = self._s16_6_kw("2020-03-15", cancellation_order_date="2020-06-01",
+                            cancellation_effective_date="2020-01-01", revocation_order_date="2026-12-01")
+        res, _, s = self._run("2020-03-15", "2026-12-20", inv="S16-6", claim_period="2026-11", **kw)
+        self.assertEqual(s["claim_ready_amount"], "1800.00")
+        self.assertEqual(res["eligibility"]["s16"].get("exception_applied"), "s16_6_revocation_window")
+
+    def test_s16_6_invoice_outside_cancellation_period_blocked(self):
+        # Invoice BEFORE the effective cancellation date -> not a 16(6)(ii) invoice.
+        kw = self._s16_6_kw("2023-12-15")
+        res, _, s = self._run("2023-12-15", "2026-12-31", inv="S16-6", claim_period="2026-11", **kw)
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        self.assertFalse(res["eligibility"]["s16"]["invoice_in_cancellation_period"])
+        # Invoice AFTER revocation: ordinary window governs (not 16(6)(ii)).
+        res2, _, s2 = self._run("2027-01-15", "2027-01-20", inv="S16-6", claim_period="2026-11", **kw)
+        self.assertEqual(s2["claim_ready_amount"], "1800.00")
+        self.assertNotEqual(res2["eligibility"]["s16"].get("exception_applied"), "s16_6_revocation_window")
+
     def test_s16_6_order_after_deadline_not_restricted_fails(self):
-        # Cancellation ORDER 2023-12-15 is AFTER the 16(4) deadline 2023-11-30:
-        # availment WAS restricted on the order date -> 16(6) unavailable even
-        # with evidence and a timely revocation-window filing.
-        kw = self._s16_6_kw("2022-06-15", cancellation_order_date="2023-12-15",
-                            cancellation_effective_date="2023-12-15", revocation_order_date="2024-02-10")
-        res, _, s = self._run("2022-06-15", "2024-03-01", inv="S16-6", claim_period="2024-02", **kw)
+        # Invoice 2024-08-15 is FY2024-25: 16(4) deadline 2025-11-30. Cancellation
+        # ORDER 2025-12-15 is AFTER that deadline: availment WAS restricted on the
+        # order date -> 16(6) unavailable even with evidence, an in-period invoice
+        # (effective 2024-08-01, retrospective vs the order) and timely filing.
+        kw = self._s16_6_kw("2024-08-15", cancellation_order_date="2025-12-15",
+                            cancellation_effective_date="2024-08-01", revocation_order_date="2026-12-01")
+        res, _, s = self._run("2024-08-15", "2026-12-31", inv="S16-6", claim_period="2026-11", **kw)
         self.assertEqual(s["claim_ready_amount"], "0.00")
         self.assertFalse(res["eligibility"]["s16"]["not_restricted_on_cancellation_order_date"])
 
     def test_s16_6_missing_evidence_or_review_blocked(self):
         # Statutory dates satisfied but NO evidenced/CA-reviewed exception key.
-        kw = self._s16_6_kw("2022-06-15", s16_exception_keys=set())
-        _, _, s = self._run("2022-06-15", "2024-03-11", inv="S16-6", claim_period="2024-02", **kw)
+        kw = self._s16_6_kw("2024-08-15", s16_exception_keys=set())
+        _, _, s = self._run("2024-08-15", "2026-12-31", inv="S16-6", claim_period="2026-11", **kw)
         self.assertEqual(s["claim_ready_amount"], "0.00")
         # Missing revocation order date -> window (ii) cannot be established.
-        kw2 = self._s16_6_kw("2022-06-15", revocation_order_date=None)
-        _, _, s2 = self._run("2022-06-15", "2024-03-11", inv="S16-6", claim_period="2024-02", **kw2)
+        kw2 = self._s16_6_kw("2024-08-15", revocation_order_date=None)
+        _, _, s2 = self._run("2024-08-15", "2026-12-31", inv="S16-6", claim_period="2026-11", **kw2)
         self.assertEqual(s2["claim_ready_amount"], "0.00")
+        # Missing cancellation order date -> non-restriction cannot be established.
+        kw3 = self._s16_6_kw("2024-08-15", cancellation_order_date=None, cancellation_effective_date=None)
+        _, _, s3 = self._run("2024-08-15", "2026-12-31", inv="S16-6", claim_period="2026-11", **kw3)
+        self.assertEqual(s3["claim_ready_amount"], "0.00")
 
     def test_s16_6_ordinary_window_still_available(self):
         # Window (i): filed by the ordinary 16(4) deadline is eligible without

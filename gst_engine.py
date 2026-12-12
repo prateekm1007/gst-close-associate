@@ -358,6 +358,14 @@ def _add_days(d, n):
     return d + _td(days=n)
 
 
+def _add_months_to_date(d, months):
+    import calendar as _cal
+    total = d.year * 12 + (d.month - 1) + int(months)
+    y, m0 = divmod(total, 12)
+    m = m0 + 1
+    return date(y, m, min(d.day, _cal.monthrange(y, m)[1]))
+
+
 def s16_evaluation_date(return_filing_date=None, claim_period=None, books=None,
                         is_qrmp=False, buyer_state=""):
     """Explicit return-filing/evaluation date for the s.16 time-limit test.
@@ -391,6 +399,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
               prior_portal_keys=None, verified_evidence_keys=None, resolved_blockers=None,
               rcm_verified_keys=None, import_boe_keys=None, import_igst_keys=None, isd_verified_keys=None,
               claim_period=None, annual_return_dates=None, return_filing_date=None, is_qrmp=False,
+              filing_date_basis=None,
               cancellation_order_date=None, cancellation_effective_date=None, revocation_order_date=None,
               s16_exception_keys=None):
     """Returns (results, exceptions, summary). Pure & deterministic, order-independent.
@@ -405,6 +414,8 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     # the claim period, else fail closed. The tax-period END is never used.
     _claim_date, _filing_basis = s16_evaluation_date(
         return_filing_date, claim_period, books, is_qrmp=is_qrmp, buyer_state=buyer_state)
+    if filing_date_basis and _claim_date is not None:
+        _filing_basis = filing_date_basis
     _claim_period_start = None
     _cp = str(claim_period or "")[:7]
     if _cp and len(_cp) == 7 and _cp[4] == "-":
@@ -658,15 +669,28 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 _ord = _parse_invoice_date(cancellation_order_date)
                 _eff = _parse_invoice_date(cancellation_effective_date) or _ord
                 _rev = _parse_invoice_date(revocation_order_date)
+                _invd = _parse_invoice_date(b.get("date"))
                 _not_restricted = bool(_ord and _ord <= _ideadline)
                 _w_ii_end = _add_days(_rev, 30) if _rev else None
-                _in_w_ii = bool(_rev and _eff and _claim_date <= _w_ii_end and _eff <= _claim_date
-                                and (_claim_period_start is None or (_claim_period_start <= _rev and _rev <= _add_days(_claim_period_start, 400))))
+                # Exact statutory period test (no fixed-day proxy): the invoice
+                # must pertain to the period from the effective cancellation date
+                # through the revocation ORDER date (s.16(6)(ii)), the claim
+                # return period must overlap that span, and the return must be
+                # filed within 30 days after the revocation order date.
+                _invoice_in_period = bool(_eff and _rev and _invd and _eff <= _invd <= _rev)
+                _period_overlaps = True
+                if _claim_period_start is not None and _eff and _rev:
+                    _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 1), -1)
+                    _period_overlaps = _claim_period_start <= _rev and _claim_period_end >= _eff
+                _in_w_ii = bool(_rev and _invoice_in_period and _period_overlaps
+                                and _rev <= _claim_date <= _w_ii_end)
                 _s16_prov.update({
                     "cancellation_order_date": _ord.isoformat() if _ord else None,
                     "cancellation_effective_date": _eff.isoformat() if _eff else None,
                     "revocation_order_date": _rev.isoformat() if _rev else None,
                     "not_restricted_on_cancellation_order_date": _not_restricted,
+                    "invoice_in_cancellation_period": _invoice_in_period,
+                    "claim_period_overlaps_cancellation_period": _period_overlaps,
                     "revocation_window_end": _w_ii_end.isoformat() if _w_ii_end else None,
                     "s16_exception_evidenced_and_ca_reviewed": key in (s16_exception_keys or set()),
                 })

@@ -56,18 +56,24 @@ production gates and supply-chain pinning.
     (per-FY notified table incl. extensions, stored separately from actual
     filing dates; exact calendar date, deletion only after expiry), extended
     by the later of proceedings-final-disposal + 1 year, document
-    `retention_until`, and legal holds. Sweeps, purges and client deletion all
+    `retention_until`, and legal holds. Statutory dates are PER-FY records via
+    the CA+step-up API (audited prev→new with reason + evidence ref); one FY's
+    value never affects another FY. Sweeps, purges and client deletion all
     honour it; protected clients are archived/soft-deleted, never destroyed.
 12. **Section 16 time limits are per-invoice against an explicit filing date.**
     16(4) deadline = 30 Nov following the invoice FY or annual-return
     furnishing date, whichever earlier; evaluated at the intended due date
-    (approval) and ACTUAL filing date (filing re-evaluation), never period-end;
-    unavailable date fails closed. 16(5) is statutory (FY17-18..20-21, return
-    filed ≤30-Nov-2021, no evidence doc required). 16(6) needs the s.16(4)
-    non-restriction on the cancellation ORDER date + either filing window
+    (approval) and ACTUAL filing date (filing re-evaluation compared
+    invoice-by-invoice, never aggregate-only), never period-end; unavailable
+    date fails closed. A user-entered filing date counts ONLY with a verified
+    FILING_RECEIPT (integrity + CA substantive review, meta matching the ack);
+    otherwise it is ignored and audited. 16(5) is statutory (FY17-18..20-21,
+    return filed ≤30-Nov-2021, no evidence doc required). 16(6) needs the
+    s.16(4) non-restriction on the cancellation ORDER date, the invoice inside
+    [effective cancellation, revocation order], and either filing window
     (16(4) deadline or 30 days after revocation ORDER), with structured
-    S16_EXCEPTION evidence + CA substantive review. Expired/undated invoices
-    get `ITC_TIME_LIMIT_REVIEW`, never silent claim-ready.
+    S16_EXCEPTION evidence + CA substantive review (retrospective effective
+    dates are valid). Expired/undated invoices get `ITC_TIME_LIMIT_REVIEW`.
 13. **Purpose-specific evidence only.** RCM/Import-BoE/Import-IGST/ISD each
     need their own bound, structurally valid (real PDF/PNG/JPEG parser),
     integrity-verified, CA-substantively-reviewed documents. Generic evidence
@@ -85,8 +91,10 @@ production gates and supply-chain pinning.
     rest, role-aware policy (CA >=12), single-use, session-revoking, and its
     (jobless) delivery actually dispatches: ENC1 payloads decrypt only in
     memory at dispatch, undecryptable/expired fail closed, and no token is
-    created unless delivery can be queued atomically. Login does
-    dummy-KDF work for unknown accounts; stored hashes are versioned
+    created unless delivery can be queued atomically; the SCHEDULER dispatches
+    the outbox automatically every tick (no manual CA trigger). Login does
+    equalised ~600k KDF work on every failure path (unknown/legacy/current/
+    empty-hash); stored hashes are versioned
     `v2$pbkdf2-sha256$600k` with legacy verify + rehash-on-login.
 16. **PII never reaches providers raw.** Field-aware + pattern redaction for
     PAN/Aadhaar/IFSC/bank accounts/Indian mobiles/emails/GSTINs before any AI
@@ -94,7 +102,8 @@ production gates and supply-chain pinning.
     bound to the stored job/communication and that firm's own credential
     (revocation is a tombstone — global secret never resurrects a revoked firm,
     and no global fallback exists in production);
-    callback dedupe is an atomic exact-equality claim, never `LIKE`.
+    callback dedupe is an atomic exact-equality claim, never `LIKE` (only a
+    unique conflict means duplicate; locks/IO → 503 for provider retry).
 17. **Supply chain pinned.** GitHub Actions pinned to commit SHAs; Dependabot
     watches actions + pip weekly; pip-audit runs in CI.
 
