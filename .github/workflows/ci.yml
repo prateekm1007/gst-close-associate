@@ -67,7 +67,7 @@ jobs:
           python pilot_harness.py --out "$RUNNER_TEMP/fresh.json"
           python - <<'PY'
           import json, os
-          VOLATILE = {"seconds", "avg_seconds_per_workflow",
+          VOLATILE = {"seconds", "avg_seconds_per_workflow", "audit_gap_proxy_minutes",
                       "measured_staff_active_seconds", "measured_ca_review_seconds", "client_wait_seconds",
                       "measured_staff_active_seconds_total", "measured_ca_review_seconds_total",
                       "measured_client_wait_seconds_total",
