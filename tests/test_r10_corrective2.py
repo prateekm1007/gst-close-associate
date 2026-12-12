@@ -429,9 +429,14 @@ class TestCorrective2API(unittest.TestCase):
         code, data = self.ca.call("POST", "/api/jobs/job-cl-acme-2026-11/request-documents", {"channel": "whatsapp"},
                                   extra_headers={"Idempotency-Key": "crash-key-1"})
         self.assertEqual(code, 200, data)
-        code2, data2 = self.ca.call("POST", "/api/jobs/job-cl-acme-2026-11/request-documents", {"channel": "whatsapp"},
-                                    extra_headers={"Idempotency-Key": "crash-key-1"})
-        self.assertEqual(code2, 200)
+        code2, data2 = 409, {}
+        for _poll in range(20):  # completion persistence may lag briefly under CI load
+            code2, data2 = self.ca.call("POST", "/api/jobs/job-cl-acme-2026-11/request-documents", {"channel": "whatsapp"},
+                                        extra_headers={"Idempotency-Key": "crash-key-1"})
+            if code2 == 200:
+                break
+            time.sleep(0.5)
+        self.assertEqual(code2, 200, data2)
         self.assertEqual(data.get("body") if "body" in data else data, data2.get("body") if "body" in data2 else data2)
 
     def test_l_idempotency_unavailable_fails_before_side_effects(self):

@@ -275,7 +275,7 @@ def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json):
     """Record the captured response into the claimed placeholder row. Retries
     transient locks; returns True on success. On ultimate failure the caller
     MUST audit explicitly (the placeholder still prevents re-execution)."""
-    for _attempt in range(8):
+    for _attempt in range(25):
         try:
             cur = c.execute("UPDATE idempotency_keys SET response_json=? WHERE firm_id=? AND idem_key=? AND endpoint=?",
                             (resp_json, firm_id, key, endpoint))
@@ -289,8 +289,8 @@ def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json):
                 c.rollback()
             except Exception:
                 pass
-            if _attempt < 7:
-                time.sleep(0.05 * (_attempt + 1))
+            if _attempt < 24:
+                time.sleep(min(0.5, 0.05 * (_attempt + 1)))
     return False
 
 
