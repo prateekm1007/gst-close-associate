@@ -5,12 +5,9 @@
 <aside>
   <div><div class="logo">GST Close <span>Associate</span></div>
   <div class="tag">An AI employee for CA firms — it completes the monthly GST close, a CA approves it.</div></div>
-  <div><label>Signed in as (demo)</label>
-    <select id="userSel" onchange="setUser(this.value)">
-      <option value="ca@sharmaca.in">R. Sharma, FCA — CA reviewer (Sharma &amp; Co)</option>
-      <option value="staff@sharmaca.in">Priya Nair — Staff (Sharma &amp; Co)</option>
-      <option value="ca@patelassociates.in">A. Patel, FCA — CA reviewer (Patel Associates)</option>
-    </select></div>
+  <div><label>Session (server-resolved identity)</label>
+    <button class="secondary" onclick="logout()">Logout</button>
+    <div class="tag" style="margin-top:6px">Firm and role come from your server session — never from a request header.</div></div>
   <div class="sidecard"><h4 id="firmName">Firm</h4><div class="tag" id="firmPlan"></div></div>
   <div><label>Clients (tenant-isolated)</label><div id="clientList"></div></div>
   <div class="sidecard"><h4>How autonomy works</h4><div class="tag">
@@ -18,6 +15,16 @@
     CA only: tax judgements, filing approval. Blocking exceptions gate approval.</div></div>
 </aside>
 <main>
+  <div id="loginCard" class="card" style="display:none;max-width:520px">
+    <h3>Log in</h3>
+    <form onsubmit="login(event)">
+      <label style="color:var(--muted)">Email</label><input id="loginEmail" type="email" required value="ca@sharmaca.in">
+      <label style="color:var(--muted);margin-top:10px">Password</label><input id="loginPw" type="password" required value="SharmaCA@123">
+      <div style="margin-top:12px"><button type="submit" class="accent">Log in</button></div>
+    </form>
+    <div class="muted" style="margin-top:10px">Demo accounts: ca@sharmaca.in / SharmaCA@123 (CA) · staff@sharmaca.in / Staff@12345 (staff, Acme+Verde only) · ca@patelassociates.in / PatelCA@123 (other firm). Change before any real use.</div>
+  </div>
+  <div id="appMain" style="display:none">
   <h1 id="dashTitle">Monthly GST close</h1>
   <div class="sub">Give it a client portfolio and accounting data. It coordinates collection, reconciles books vs GSTR-2B, resolves routine exceptions and presents a review-ready package.</div>
   <div class="kpis" id="kpis"></div>
@@ -39,6 +46,7 @@
         <button class="secondary" onclick="act('request-documents',{channel:'email'})">Request by email</button>
         <button class="accent" onclick="clientReply()">Simulate client reply &amp; resume</button>
         <button class="secondary" onclick="act('run-reconciliation',{})">Re-run reconciliation</button>
+        <button class="secondary" onclick="act('retry-reconciliation',{})">Retry / recover</button>
       </div>
       <div class="actions">
         <label style="color:var(--muted)">Upload purchase register CSV <input type="file" accept=".csv" onchange="uploadFile(this,'books')"></label>
@@ -53,7 +61,7 @@
       <div class="actions" style="margin-top:14px">
         <button class="accent" onclick="approve(false)">CA approve package</button>
         <button class="secondary" onclick="approve(true)">Approve with override</button>
-        <button onclick="act('record-filing',{})">Record filing</button>
+        <button onclick="recordFiling()">Record filing acknowledgement</button>
         <button class="secondary" onclick="act('close',{})">Close job</button>
         <a id="pkgJson" target="_blank"><button class="secondary">Package JSON</button></a>
         <a id="pkgCsv" target="_blank"><button class="secondary">Workpaper CSV</button></a>
@@ -74,13 +82,14 @@
     <div><label>GSTIN (15-char, checksum validated)</label><input id="ncGstin" required placeholder="27AABCS1234A1Z?"></div>
     <div><label>State</label><input id="ncState" maxlength="2" placeholder="27"></div>
     <div><label>Contact email</label><input id="ncEmail" type="email" placeholder="accounts@client.example"></div>
+    <div><label>QRMP filer?</label><input id="ncQrmp" type="checkbox" style="width:auto"></div>
     <button type="submit">Add + create Nov job</button></form>
     <div class="muted" style="margin-top:8px">A client GSTIN with a bad checksum is rejected server-side — the same validation used on supplier invoices.</div></div>
 
   <h2>What to try (2 minutes)</h2>
   <div class="card muted">
-    1) Open <b>Acme Retail</b> → note 6 blocking exceptions and ITC at risk. 2) <b>Request documents</b> — a WhatsApp-ready draft is generated from the actual exceptions.
-    3) <b>Simulate client reply</b> — the interrupted workflow resumes automatically instead of dying at “missing”. 4) Open the <b>Patel</b> user → Acme disappears (tenant isolation). 5) As <b>staff</b>, try Approve → blocked. As CA, resolve blocking exceptions or override with a note → approve → record filing → download the workpaper.
+    1) Log in as CA → open <b>Acme Retail</b> → note the hard blockers (duplicate, bad GSTIN) that can never be overridden. 2) <b>Request documents</b> — a draft is generated from the actual exceptions. 3) <b>Simulate client reply</b> — items move to <i>awaiting verification</i>; a reply alone resolves nothing. 4) Resolve with a note <b>and evidence reference</b>. 5) CA approve (snapshot is hash-bound) → record filing acknowledgement → download. Uploading changed data after approval invalidates it. Log in as Patel → Acme disappears; as staff, Northwind is invisible.
+  </div>
   </div>
 </main></div>
 <script src="app.js"></script>

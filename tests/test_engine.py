@@ -42,5 +42,37 @@ class TestReconcile(unittest.TestCase):
         self.assertEqual(fields["supplier_gstin"], "27AAKCS1234A1ZS")
         self.assertGreater(conf["supplier_gstin"], 0.9)
 
+class TestPreR1Regressions(unittest.TestCase):
+    """Permanent regressions for the three defects found in pre-R1 development.
+    Expected values below are hand-calculated constants, not engine outputs."""
+
+    def test_regression_portal_itc_includes_matched_rows(self):
+        # Bug 1 (pre-R1): portal ITC summed only missing-in-books rows (4500).
+        # Hand sum of all 7 portal tax amounts: 18000+9000+14400+9900+3600+9000+4500 = 68400.
+        _, _, s = e.reconcile(load("purchase_register.csv"), load("gstr2b.csv"), "27")
+        self.assertEqual(s["itc_as_per_gstr2b"], "68400.00")
+        self.assertEqual(s["portal_reported_itc"], "68400.00")
+
+    def test_regression_tax_mismatch_not_amount_mismatch(self):
+        # Bug 2 (pre-R1): TN-19 has same taxable, different tax -> TAX_MISMATCH.
+        _, excs, _ = e.reconcile(load("purchase_register.csv"), load("gstr2b.csv"), "27")
+        self.assertIn(("TAX_MISMATCH", "TN-19"), {(x["type"], x["invoice_no"]) for x in excs})
+
+    def test_regression_extraction_not_word_supplier(self):
+        # Bug 3 (pre-R1): invoice number extraction captured the word "Supplier".
+        fields, _ = e.extract_invoice_text(open(os.path.join(ROOT, "invoice_text.txt")).read())
+        self.assertEqual(fields["invoice_no"], "SI-777")
+
+    def test_filing_schedules(self):
+        self.assertEqual(e.filing_schedule("2026-11")["gstr1_due"], "2026-12-11")
+        self.assertEqual(e.filing_schedule("2026-11")["gstr3b_due"], "2026-12-20")
+        q = e.filing_schedule("2026-12", is_qrmp=True)
+        self.assertEqual(q["gstr1_due"], "2027-01-25")
+        self.assertEqual(q["invoice_upload_due"], "2027-01-13")
+        q2 = e.filing_schedule("2027-02", is_qrmp=True)  # Jan-Mar quarter
+        self.assertEqual(q2["quarter_end_period"], "2027-03")
+        self.assertEqual(q2["gstr3b_due"], "2027-04-25")
+
+
 if __name__ == "__main__":
     unittest.main()

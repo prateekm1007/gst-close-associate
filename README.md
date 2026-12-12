@@ -17,17 +17,21 @@ python server.py --port 8000
 # open http://127.0.0.1:8000
 ```
 
-Demo users (picker in the sidebar — MVP auth, no passwords yet):
+Login (real password auth, server-side sessions — R1 Phase 4; the old header picker is gone):
 
-| User | Role | Firm |
-|---|---|---|
-| `ca@sharmaca.in` | CA reviewer | Sharma & Co |
-| `staff@sharmaca.in` | Staff | Sharma & Co |
-| `ca@patelassociates.in` | CA reviewer | Patel Associates (proves tenant isolation) |
+| User | Password | Role | Firm / access |
+|---|---|---|---|
+| `ca@sharmaca.in` | `SharmaCA@123` | CA reviewer | Sharma & Co (all its clients) |
+| `staff@sharmaca.in` | `Staff@12345` | Staff | Sharma & Co, assigned Acme + Verde only |
+| `ca@patelassociates.in` | `PatelCA@123` | CA reviewer | Patel Associates (proves tenant isolation) |
 
-**2-minute demo:** open *Acme Retail* (sample books + GSTR-2B pre-loaded, 6 blocking
-exceptions) → **Request documents (WhatsApp)** → **Simulate client reply & resume** →
-resolve exceptions → as CA, **Approve** → **Record filing** → download the package.
+**2-minute demo:** log in as CA → open *Acme Retail* (sample books + GSTR-2B pre-loaded;
+note the hard blockers) → **Request documents** → **Simulate client reply** (moves items to
+*awaiting verification* — a reply alone resolves nothing) → resolve with note + evidence
+reference → as CA, **Approve** (hash-bound snapshot) → **Record filing acknowledgement** →
+download the package. Uploading changed data afterwards invalidates the approval.
+
+Backups: `python backup.py` (consistent SQLite copy + SHA-256 manifest in `backups/`).
 
 ## Verify
 
@@ -46,11 +50,11 @@ and a client reply automatically resumes the workflow.
 |---|---|---|
 | 1 | Multi-client workspace, tenant-isolated by firm | `server.py` (all queries scoped by `firm_id`) |
 | 2 | Recurring monthly GST workflow with enforced state machine | `jobs` + `TRANSITIONS`; job auto-created per client/period, GSTR-3B due 20th next month |
-| 3 | Document ingestion: CSV uploads (books / GSTR-2B), invoice-text extraction with per-field confidence | `/upload`, `gst_engine.extract_invoice_text` |
-| 4 | Invoice validation: real GSTIN format + **checksum**, arithmetic, tax-rate, CGST/SGST-vs-IGST head checks | `gst_engine.validate_row` |
-| 5 | Purchase register vs GSTR-2B reconciliation: matched, amount/tax mismatch, missing-in-2B, missing-in-books, duplicate, invalid GSTIN, tax-head mismatch — each evidence-linked with a recommended action and owner | `gst_engine.reconcile` |
-| 6 | Automated client follow-ups + **feedback loop**: the draft is generated from the actual open exceptions; a client reply resolves client-owned items and the workflow *resumes* (resolutions survive re-runs by fingerprint) | `/request-documents`, `/client-reply` |
-| 7 | Review-ready filing package (JSON / workpaper CSV / HTML) with ITC summary and append-only audit trail; CA approval gate; filing recorded only after approval | `/package`, `/approve`, `/record-filing` |
+| 3 | Document ingestion: CSV uploads (books / GSTR-2B, extended R1 schema: doc types, IMS, cess, POS, RCM/import/ISD flags), versioned documents, invoice-text extraction with per-field confidence (low-confidence held for verification, never auto-booked) | `/upload`, `gst_engine.extract_invoice_text` |
+| 4 | Invoice validation: GSTIN format + **checksum** (not proof of registration), recipient GSTIN, arithmetic incl. cess, tax-rate, place-of-supply tax-head + per-head symmetry | `gst_engine.validate_row` |
+| 5 | Purchase register vs GSTR-2B reconciliation incl. IMS states, 2B ITC categories, credit/debit notes, amendments, RCM/import/ISD channels, cross-period duplicates — five ITC layers kept separate (books / portal / reconciliation / potential eligibility / CA-approved); uncertain items are conditional, never silently eligible | `gst_engine.reconcile` |
+| 6 | Client follow-ups (queued drafts) + evidence-based feedback loop: replies are recorded with an event id (duplicates ignored) and move items to *awaiting verification*; only a note **plus evidence reference** resolves a blocking exception | `/request-documents`, `/client-reply`, `/resolve-exception` |
+| 7 | Review-ready filing package (JSON / workpaper CSV / HTML) with package hash, immutable CA approval snapshot bound to the exact data version (any later financial change invalidates it), run history + diff since previous reconciliation, hash-chained audit trail; hard blockers can never be overridden | `/package`, `/approve`, `/record-filing` |
 
 ### Deterministic by design
 
@@ -98,16 +102,27 @@ bad-checksum GSTIN (XX-500), wrong tax head (DL-103), missing in books (TN-88).
 
 ## Honest limitations of this MVP
 
-- **Auth is a demo picker** (header-based). Production needs real sessions, RBAC,
-  encryption at rest, retention/deletion controls (DPDP Act 2023 / DPDP Rules 2025
-  phased commencement) before handling real client data.
+- **Auth is real but demo-grade:** PBKDF2 passwords, server sessions, CSRF, RBAC +
+  client assignments are implemented and tested; seeded demo passwords **must be
+  changed**, and production still needs TLS termination (supported via
+  `--tls-cert/--tls-key`), rate-limit persistence, and password-reset flows before
+  real taxpayer data. Encryption at rest is a deployment control (encrypted volume/media
+  for `gst.db` and backups) — not implemented in-app; see `AUDIT_R1.md`.
+- **Retention/deletion:** CA-only client deletion and closed-job purge endpoints exist;
+  a DPDP-aligned retention schedule per firm still needs legal confirmation.
 - **WhatsApp/email are queued drafts**, not sent via a provider. Wire Meta WhatsApp
   Cloud API / SES behind `communications` without changing the workflow.
-- **No GST-portal automation.** Filing is recorded against an acknowledgement from
-  the authorised process — portal scraping/credential sharing is deliberately excluded.
-- **Invoice extraction handles text/CSV** (confidence-flagged). Scanned-PDF OCR is the
-  next ingestion step; low-confidence fields must be human-checked, never auto-filed.
-- Single-node SQLite. Scale path: Postgres + queue workers per firm tenant.
+- **No GST-portal automation.** Filing records an acknowledgement from the authorised
+  process; the product does not claim a return was submitted. Portal scraping/credential
+  sharing is deliberately excluded.
+- **Invoice extraction handles text/CSV** (confidence-flagged, low-confidence held).
+  Scanned-PDF OCR is the next ingestion step.
+- GST semantics (IMS/2B category mapping, QRMP dates) are rule-encoded from the
+  R1 directive's categories and **must be validated against genuine portal exports
+  with participating CAs** (Phase 7) before pilot reliance; GSTIN checksum validity
+  never proves active registration.
+- Single-node SQLite (WAL + busy-timeout + hash-chained audit). Scale path:
+  Postgres + queue workers per firm tenant.
 
 ## Build sequence next
 
