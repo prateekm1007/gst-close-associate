@@ -114,14 +114,18 @@ class TestEngineR3(unittest.TestCase):
                   boe_no="BOE-1", import_igst_ref="CH-1", blocked_credit_flag="Y",
                   blocked_category="17(5)(b)", blocked_source="ca", blocked_rule_version="GST-RULES-2026.1", blocked_reviewer="ca@x.in")
         key = e.match_key(imp)
-        _, _, s = e.reconcile([imp], [], "27", verified_evidence_keys={key})
+        # R10: generic legacy set alone must NOT unlock import (purpose sets required)
+        _, _, s0 = e.reconcile([imp], [], "27", verified_evidence_keys={key})
+        self.assertEqual(s0["evidence_verified_amount"], "0.00")
+        self.assertEqual(s0["claim_ready_amount"], "0.00")
+        _, _, s = e.reconcile([imp], [], "27", import_boe_keys={key}, import_igst_keys={key})
         self.assertEqual(s["evidence_verified_amount"], "1800.00")
         self.assertEqual(s["claim_ready_amount"], "0.00")
         self.assertEqual(s["itc_at_risk"], "1800.00")
         # clean verified import -> claim-ready
         imp2 = row("IMP-V", igst="1800", cgst="0", sgst="0", import_flag="Y", supplier_gstin="",
                    boe_no="BOE-1", import_igst_ref="CH-1")
-        _, _, s2 = e.reconcile([imp2], [], "27", verified_evidence_keys={key})
+        _, _, s2 = e.reconcile([imp2], [], "27", import_boe_keys={key}, import_igst_keys={key})
         self.assertEqual(s2["claim_ready_amount"], "1800.00")
         self.assertEqual(s2["itc_at_risk"], "0.00")
         # duplicate normal invoice with verified evidence key passed: blocker still wins

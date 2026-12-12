@@ -4,7 +4,8 @@ import gst_engine as e
 
 ROOT = os.path.join(os.path.dirname(__file__), "..", "sample_data")
 def load(name):
-    return list(csv.DictReader(open(os.path.join(ROOT, name))))
+    with open(os.path.join(ROOT, name), newline="") as f:
+        return list(csv.DictReader(f))
 
 class TestGSTIN(unittest.TestCase):
     def test_valid(self):
@@ -37,7 +38,8 @@ class TestReconcile(unittest.TestCase):
             self.assertIn(expected, types)
 
     def test_extraction(self):
-        fields, conf = e.extract_invoice_text(open(os.path.join(ROOT, "invoice_text.txt")).read())
+        with open(os.path.join(ROOT, "invoice_text.txt")) as f:
+            fields, conf = e.extract_invoice_text(f.read())
         self.assertEqual(fields["invoice_no"], "SI-777")
         self.assertEqual(fields["supplier_gstin"], "27AAKCS1234A1ZS")
         self.assertGreater(conf["supplier_gstin"], 0.9)
@@ -60,7 +62,8 @@ class TestPreR1Regressions(unittest.TestCase):
 
     def test_regression_extraction_not_word_supplier(self):
         # Bug 3 (pre-R1): invoice number extraction captured the word "Supplier".
-        fields, _ = e.extract_invoice_text(open(os.path.join(ROOT, "invoice_text.txt")).read())
+        with open(os.path.join(ROOT, "invoice_text.txt")) as f:
+            fields, _ = e.extract_invoice_text(f.read())
         self.assertEqual(fields["invoice_no"], "SI-777")
 
     def test_filing_schedules(self):

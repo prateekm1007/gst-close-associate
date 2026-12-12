@@ -24,9 +24,9 @@ class TestSchemaDrift(unittest.TestCase):
             gst_import.JsonPortalAdapter().parse(json.dumps(
                 {"totalTaxLiability": 999, "invoices": [{"invoiceNo": "J-3", "taxableValue": 100}]}))
         # harmless unknown metadata is preserved, not quarantined
-        rows, meta = gst_import.CsvAdapter().parse("Invoice No,Taxable Value,ErpInternalNote\nJ-4,100,hello\n")
+        rows, meta = gst_import.CsvAdapter().parse("Invoice No,Taxable Value,Notes\nJ-4,100,hello\n")
         self.assertEqual(rows[0]["invoice_no"], "J-4")
-        self.assertIn("ErpInternalNote", meta["unknown_fields"])
+        self.assertIn("Notes", meta["unknown_fields"])
 
     def test_json_wrapper_only_and_mixed_sections(self):
         payload = [{"data": [{"invoiceNo": "W-1", "taxableValue": 5}]},

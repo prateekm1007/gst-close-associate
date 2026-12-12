@@ -14,7 +14,7 @@ PORTAL = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,t
 PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
        b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
        b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-       b"trailer<</Root 1 0 R>>\n%%EOF\n")
+       b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
 
 
 class TestR9EvidenceAtUse(unittest.TestCase):
