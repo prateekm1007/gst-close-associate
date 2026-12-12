@@ -119,10 +119,17 @@ class TestAuthR2(unittest.TestCase):
 
 
     def test_5_ca_mfa_reset_recovers_lost_authenticator(self):
+        # R10 §7 (supersedes R2 behaviour): MFA reset now REQUIRES fresh step-up
+        # (password + TOTP/recovery). Password-only reset must be refused.
         c = server.conn()
         staff_id = c.execute("SELECT id FROM users WHERE email=?", (STAFF[0],)).fetchone()["id"]
+        ca_secret = c.execute("SELECT mfa_secret FROM users WHERE email=?", (CA[0],)).fetchone()["mfa_secret"]
         c.close()
-        code, data = self.ca.call("POST", "/api/admin/reset-mfa", {"user_id": staff_id})
+        code, data = self.ca.call("POST", "/api/admin/reset-mfa", {"user_id": staff_id, "reason": "lost authenticator"})
+        self.assertEqual(code, 403, data); self.assertEqual(data.get("code"), "STEPUP_REQUIRED")
+        stepup = {"password": CA[1], "totp": server._totp_code(ca_secret, int(time.time() // 30) + 1),
+                  "reason": "lost authenticator"}
+        code, data = self.ca.call("POST", "/api/admin/reset-mfa", {"user_id": staff_id, **stepup})
         self.assertEqual(code, 200, data)
         cl = Client(self.port)
         code, data = cl.call("POST", "/api/auth/login", {"email": STAFF[0], "password": STAFF_NEW_PW}, csrf=False)

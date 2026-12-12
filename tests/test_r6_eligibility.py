@@ -12,7 +12,7 @@ VERDE = "job-cl-verde-2026-11"
 
 
 def _row(inv, **kw):
-    r = {"invoice_no": inv, "supplier_gstin": MH, "supplier_name": "S", "taxable": "10000",
+    r = {"invoice_no": inv, "date": "2026-11-05", "supplier_gstin": MH, "supplier_name": "S", "taxable": "10000",
          "cgst": "900", "sgst": "900", "igst": "0", "cess": "0", "gst_rate": "18", "total": "11800",
          "place_of_supply": "27", "ims_applicable": "N", "itc_category_applicable": "N"}
     r.update(kw)

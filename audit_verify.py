@@ -23,8 +23,14 @@ def recompute(db_path, upto_id=None):
     except sqlite3.Error as e:
         return {"ok": False, "reason": f"audit_log unreadable: {e}", "upto_id": 0, "head_hash": "", "count": 0}
     for r in rows:
-        payload = f"{prev}|{r['firm_id']}|{r['job_id']}|{r['actor']}|{r['action']}|{r['detail']}|{r['created_at']}"
-        expect = hashlib.sha256(payload.encode()).hexdigest()
+        cols = r.keys()
+        if "chain_version" in cols and int(r["chain_version"] or 1) >= 2:
+            payload = json.dumps([prev, r["firm_id"], r["job_id"], r["actor"], r["action"], r["detail"], r["created_at"]],
+                                 ensure_ascii=False, separators=(",", ":"))
+            expect = hashlib.sha256(payload.encode()).hexdigest()
+        else:
+            payload = f"{prev}|{r['firm_id']}|{r['job_id']}|{r['actor']}|{r['action']}|{r['detail']}|{r['created_at']}"
+            expect = hashlib.sha256(payload.encode()).hexdigest()
         if not r["entry_hash"]:
             return {"ok": False, "reason": f"entry {r['id']} has empty entry_hash", "upto_id": last_id, "head_hash": prev, "count": count}
         if expect != r["entry_hash"]:
@@ -41,6 +47,10 @@ def recompute(db_path, upto_id=None):
 
 
 def cp_hash(upto_id, head_hash, count):
+    return hashlib.sha256(f"v2|{upto_id}|{head_hash}|{count}".encode()).hexdigest()
+
+
+def cp_hash_legacy(upto_id, head_hash, count):
     return hashlib.sha256(f"{upto_id}|{head_hash}|{count}".encode()).hexdigest()
 
 
@@ -74,7 +84,7 @@ def main():
             return 1
         cp = json.load(open(args.checkpoint))
         expect_hash = cp_hash(cp.get("upto_id"), cp.get("head_hash"), cp.get("count"))
-        if cp.get("checkpoint_hash") != expect_hash:
+        if cp.get("checkpoint_hash") not in (expect_hash, cp_hash_legacy(cp.get("upto_id"), cp.get("head_hash"), cp.get("count"))):
             print(f"checkpoint_hash mismatch: stored={cp.get('checkpoint_hash')} recomputed={expect_hash}", file=sys.stderr)
             return 1
         prefix = recompute(args.db, upto_id=cp.get("upto_id"))

@@ -17,18 +17,18 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install optional crypto dependency (encrypted backups)
         run: pip install -r requirements.txt
       - name: Byte-compile all sources
-        run: python -m compileall -q server.py gst_engine.py gst_import.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
+        run: python -m compileall -q server.py gst_engine.py gst_import.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py release_check.py app_config.py tests
       - name: Static analysis (undefined names / syntax)
         run: |
           pip install ruff
-          ruff check --select F821,F822,E9 server.py gst_engine.py gst_import.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py tests
+          ruff check --select F821,F822,E9 server.py gst_engine.py gst_import.py ai_worker.py backup.py audit_verify.py encryption_check.py pilot_harness.py release_check.py app_config.py tests
       - name: Dependency security scan
         run: |
           pip install pip-audit
@@ -45,25 +45,41 @@ jobs:
           PY
       - name: Documentation consistency check (substantive)
         run: |
-          test -f R5_REPORT.md
-          test -f deploy/ENCRYPTION.md
-          test -f AGENTS.md
-          test -f ENGINEERING_CONSTITUTION.md
-          # README must describe the actual R5 behaviours, not aspirational ones
-          grep -q -- "--demo-mode" README.md
-          grep -q "GST_BOOTSTRAP_CA_EMAIL" README.md
-          grep -q "GSTR-2BQ" README.md
-          grep -q "22nd" README.md
-          grep -q "24th" README.md
-          grep -q "encryption_check.py" README.md
-          grep -q "audit_verify.py" README.md
-          grep -q "pilot_harness.py" README.md
-          grep -q "GST_DB_PATH" README.md
-          grep -q "template" README.md
-      - name: Run full test suite (warnings as errors)
+          python - <<'PY'
+          import os, re, sys
+          def read(p):
+              assert os.path.exists(p), f"missing {p}"
+              return open(p, encoding="utf-8", errors="replace").read()
+          readme = read("README.md")
+          for needle in ["--demo-mode", "GST_BOOTSTRAP_CA_EMAIL", "GSTR-2BQ", "22nd", "24th",
+                         "encryption_check.py", "audit_verify.py", "pilot_harness.py", "GST_DB_PATH", "template"]:
+              assert needle in readme, f"README missing {needle}"
+          read("deploy/ENCRYPTION.md"); read("R5_REPORT.md")
+          gov = read("AGENTS.md") + "\n" + read("ENGINEERING_CONSTITUTION.md")
+          low = gov.lower()
+          assert "(version 1.1, r10)" in low or "version 1.1, r10" in low or "r10" in low
+          for needle in ["72 months", "section 16(4)", "purpose-specific", "step-up",
+                         "session", "pii", "destructive", "pull request", "independent",
+                         "external"]:
+              assert needle in low, f"governance docs missing R10 topic: {needle}"
+          assert "24 months" not in gov.split("72 months")[0][-200:], "stale 24-month retention claim near retention text"
+          ci = read(".github/workflows/ci.yml")
+          uses = re.findall(r"uses:\s*(\S+)", ci)
+          assert uses and all(re.search(r"@[0-9a-f]{40}$", u) for u in uses), f"actions not SHA-pinned: {uses}"
+          assert "-W error::ResourceWarning" in ci, "warnings-as-errors test command missing"
+          dep = read(".github/dependabot.yml")
+          assert "github-actions" in dep and "pip" in dep and "weekly" in dep
+          rc = read("release_check.py")
+          assert "enforce_admins" in rc and "UNVERIFIED" in rc
+          print("docs/supply-chain/release checks OK")
+          PY
+      - name: Release protection verification (reporting; authoritative run needs admin token)
+        continue-on-error: true
         env:
-          PYTHONWARNINGS: "error::ResourceWarning"
-        run: python -m unittest discover -s tests -v
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python release_check.py || echo "release_check reported UNVERIFIED/NON-COMPLIANT (see R10_REPORT for authorised-token result)"
+      - name: Run full test suite (warnings as errors)
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Pilot synthetic report freshness (excl. volatile durations)
         run: |
           python pilot_harness.py --out "$RUNNER_TEMP/fresh.json"

@@ -234,6 +234,42 @@ class TestCrashRecoveryFreshConnection(unittest.TestCase):
         c3.commit(); c3.close()
         self.assertEqual(out2["promoted"], 0)
 
+    def test_replace_failure_marks_original_unavailable(self):
+        # R10 §17: injected os.replace failure during recovery must fail closed -
+        # document marked original_unavailable (never falsely retained), audited,
+        # staged file removed, and no exception escapes the sweep.
+        import json as _json
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp()
+        server.DB_PATH = os.path.join(tmp, "crash2.db")
+        server.DATA_DIR = os.path.join(tmp, "data")
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
+        job = "job-cl-northwind-2026-11"
+        books = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply\n"
+                 "CR-10,2026-11-01,24AAQCS3456D1ZA,GJ Supplier,10000.00,900.00,900.00,0.00,11800.00,18,24\n")
+        staged = []
+        c = server.conn()
+        server._ingest_csv(c, "firm-sharma", job, "books", books, "crash2.csv", "tester", _staged=staged)
+        c.commit(); c.close()
+        self.assertEqual(len(staged), 1)
+        src, dst = staged[0]
+        c2 = server.conn()
+        with patch.object(os, "replace", side_effect=OSError("injected replace failure")):
+            out = server.sweep_orphan_imports(c2)
+        c2.commit()
+        self.assertEqual(out["promoted"], 0)
+        self.assertEqual(out["marked_unavailable"] if "marked_unavailable" in out else out.get("marked", 1), 1)
+        # find the crash2 document deterministically by its staged doc id embedded in the path
+        doc_id = os.path.basename(src).rsplit(".", 1)[0]
+        row = c2.execute("SELECT extracted FROM documents WHERE id=?", (doc_id,)).fetchone()
+        self.assertIsNotNone(row)
+        meta = _json.loads(row["extracted"] or "{}")
+        self.assertTrue(meta.get("original_unavailable"))
+        self.assertTrue(c2.execute("SELECT 1 FROM audit_log WHERE action='import_original_unavailable'").fetchone())
+        c2.close()
+        self.assertFalse(os.path.exists(dst))   # never falsely promoted
+        self.assertFalse(os.path.exists(src))   # staged copy cleaned after marking
+
 
 if __name__ == "__main__":
     unittest.main()

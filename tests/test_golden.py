@@ -16,7 +16,7 @@ OTHER_RECIPIENT = "07AAECM5678B2ZF"  # a different, format-valid GSTIN
 def row(inv, gstin, name, taxable, cgst="0", sgst="0", igst="0", cess="0", total=None, **kw):
     # R3: explicit non-applicability by default; rows with an IMS status/category
     # carry it explicitly, so missing values are never silently assumed.
-    r = {"invoice_no": inv, "supplier_gstin": gstin, "supplier_name": name, "taxable": taxable,
+    r = {"invoice_no": inv, "date": "2026-11-05", "supplier_gstin": gstin, "supplier_name": name, "taxable": taxable,
          "cgst": cgst, "sgst": sgst, "igst": igst, "cess": cess, "gst_rate": "18", "place_of_supply": "27",
          "ims_applicable": "N", "itc_category_applicable": "N"}
     r["total"] = total if total is not None else str(float(taxable) + float(cgst) + float(sgst) + float(igst) + float(cess))
