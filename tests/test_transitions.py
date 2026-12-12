@@ -7,8 +7,8 @@ from test_api import Client, CA, STAFF
 
 VERDE = "job-cl-verde-2026-11"
 NORTH = "job-cl-northwind-2026-11"
-MATCHED_BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,ims_status,itc_category,ims_applicable,itc_category_applicable\n"
-                 "V-1,2026-11-02,27AAKCS1234A1ZS,MH Supplier,10000.00,0.00,0.00,1800.00,11800.00,18,accepted,available,Y,Y\n")
+MATCHED_BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,ims_status,itc_category,ims_applicable,itc_category_applicable\n"
+                 "V-1,2026-11-02,27AAKCS1234A1ZS,MH Supplier,10000.00,0.00,0.00,1800.00,11800.00,18,29,accepted,available,Y,Y\n")
 MATCHED_PORTAL = MATCHED_BOOKS
 
 
@@ -36,7 +36,20 @@ class TestTransitions(unittest.TestCase):
         code, _ = self.ca.call("POST", f"/api/jobs/{VERDE}/record-filing", {"acknowledgement": "ACK-EARLY"})
         self.assertEqual(code, 409)
 
+    def _verde_m3_job(self):
+        # Verde is QRMP: use the most recent quarter-end (M3) period job for portal uploads
+        y, m = map(int, server.current_period().split("-"))
+        while m not in (3, 6, 9, 12):
+            m += 1
+            if m > 12:
+                m = 1; y += 1
+        per = f"{y:04d}-{m:02d}"
+        code, data = self.ca.call("POST", "/api/jobs", {"client_id": "cl-verde", "period": per})
+        self.assertEqual(code, 201, data)
+        return data["job_id"]
+
     def test_full_lifecycle_terminal_guards(self):
+        VERDE = self._verde_m3_job()
         code, _ = self.ca.call("POST", f"/api/jobs/{VERDE}/upload",
                                {"kind": "books", "filename": "b.csv", "content_text": MATCHED_BOOKS})
         self.assertEqual(code, 200)

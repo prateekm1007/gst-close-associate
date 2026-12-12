@@ -16,6 +16,49 @@ import json, os, re, urllib.request
 
 CONFIDENCE_THRESHOLD = 0.7
 
+# Official-source registry (R4 s.9.2): citations must resolve to entries here
+# (or to engine evidence refs) - free-text authority claims are not accepted
+# from model providers without a registered source.
+SOURCE_REGISTRY = [
+    {"id": "gst-act-s16", "title": "CGST Act Section 16 - eligibility and conditions for taking input tax credit",
+     "publisher": "Government of India (bare Act)", "effective": "2017-07-01"},
+    {"id": "gst-act-s17-5", "title": "CGST Act Section 17(5) - blocked credits",
+     "publisher": "Government of India (bare Act)", "effective": "2017-07-01"},
+    {"id": "igst-act-s7", "title": "IGST Act Section 7 - place of supply",
+     "publisher": "Government of India (bare Act)", "effective": "2017-07-01"},
+    {"id": "ims-framework", "title": "Invoice Management System (IMS) - recipient acceptance precedes GSTR-2B ITC availability",
+     "publisher": "GST Portal / CBIC advisories", "effective": "2024-10-01"},
+    {"id": "qrmp-scheme", "title": "QRMP scheme - quarterly GSTR-1 (13th), state-wise quarterly GSTR-3B (22nd/24th), PMT-06 (25th), IFF (13th), GSTR-2BQ on 14th",
+     "publisher": "CBIC notifications (verify current notification at deployment)", "effective": "2021-01-01"},
+]
+
+
+def retrieve_rules(query_terms):
+    q = " ".join(query_terms or []).lower()
+    hits = [s for s in SOURCE_REGISTRY if any(t.lower() in (s["title"] + " " + s["id"]).lower() for t in q.split())]
+    return hits or list(SOURCE_REGISTRY)
+
+
+_REDACT_PATTERNS = [
+    (re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b"), "[GSTIN]"),
+    (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[EMAIL]"),
+    (re.compile(r"\+?91[\s-]?\d{10}|\b\d{10}\b"), "[PHONE]"),
+]
+
+
+def redact_pii(obj):
+    """Tenant-aware PII minimisation before any external provider call."""
+    if isinstance(obj, str):
+        out = obj
+        for pat, repl in _REDACT_PATTERNS:
+            out = pat.sub(repl, out)
+        return out
+    if isinstance(obj, dict):
+        return {k: redact_pii(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_pii(x) for x in obj]
+    return obj
+
 RULE_LIBRARY = {
     "MISSING_IN_2B": ("ITC is available only when the invoice is reported by the supplier in GSTR-1 and reflected in GSTR-2B (Section 16(2) conditions).",
                       ["GST Act s.16 - conditions for ITC (verify against bare Act)"]),
@@ -53,6 +96,8 @@ class HttpProvider:
     def complete(self, task, context):
         if not self.url:
             return None
+        if self.url.startswith("http://") and os.environ.get("GST_AI_ALLOW_HTTP") != "1":
+            raise ValueError("AI provider URL must use HTTPS (set GST_AI_ALLOW_HTTP=1 only for localhost development)")
         prompt = (f"Task: {task}\nContext (JSON): {json.dumps(context, default=str)[:6000]}\n"
                   "Respond with JSON only: {\"explanation\": str, \"citations\": [str], \"confidence\": float 0..1, \"next_action\": str}")
         req = urllib.request.Request(self.url, method="POST",
@@ -157,8 +202,13 @@ class AIWorker:
                 "confidence": 0.8, "next_action": action}
 
     # -- model plumbing ---------------------------------------------------
+    @property
+    def mode(self):
+        return "template" if isinstance(self.provider, LocalTemplateProvider) else "model"
+
     def _run_model(self, task, context, fallback):
         provider_name = getattr(self.provider, "name", type(self.provider).__name__)
+        context = redact_pii(context)  # PII minimisation before ANY provider (incl. fake/local audit trail)
         try:
             out = self.provider.complete(task, context)
         except Exception as e:

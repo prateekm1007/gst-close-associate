@@ -154,9 +154,9 @@ def run_synthetic(out_path=None, workdir=None):
         totals["ext_total"] += len(expected_ext)
         code, _ = upload(job1, "books", "bad.csv", "nope,header\n1,2")
         failures += 1
-        clean = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,ims_status,itc_category,ims_applicable,itc_category_applicable\n"
-                 "C-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,accepted,available,Y,Y\n"
-                 "C-2,2026-11-02,07AAECM5678B2ZF,DL Supplier,20000.00,0.00,0.00,3600.00,23600.00,18,accepted,available,Y,Y\n")
+        clean = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,ims_status,itc_category,ims_applicable,itc_category_applicable\n"
+                 "C-1,2026-11-01,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,27,accepted,available,Y,Y\n"
+                 "C-2,2026-11-02,07AAECM5678B2ZF,DL Supplier,20000.00,0.00,0.00,3600.00,23600.00,18,27,accepted,available,Y,Y\n")
         code, _ = upload(job1, "books", "books.csv", clean); assert code == 200
         code, _ = upload(job1, "gstr2b", "2b.csv", clean); assert code == 200
         recoveries += 1
@@ -182,8 +182,8 @@ def run_synthetic(out_path=None, workdir=None):
         # prior period (Oct) containing PX-1, so the Nov cross-period duplicate is real
         code, data = ca.call("POST", "/api/jobs", {"client_id": cid3, "period": "2026-10"})
         prior_job = data["job_id"]
-        px_csv = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-                  "PX-1,2026-10-05,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18\n")
+        px_csv = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply\n"
+                  "PX-1,2026-10-05,27AAKCS1234A1ZS,MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,27\n")
         upload(prior_job, "books", "oct_books.csv", px_csv)
         upload(job3, "books", "golden_books.csv", _read("golden_books.csv"))
         upload(job3, "gstr2b", "golden_gstr2b.csv", _read("golden_gstr2b.csv"))

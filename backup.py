@@ -37,18 +37,26 @@ def _aesgcm():
 
 def _snapshot_bytes(db_path):
     tmp = db_path + ".snapshot-tmp"
-    src = sqlite3.connect(db_path)
-    dst = sqlite3.connect(tmp)
-    with dst:
-        src.backup(dst)
-    dst.close(); src.close()
-    data = open(tmp, "rb").read()
-    os.remove(tmp)
-    return data
+    try:
+        src = sqlite3.connect(db_path)
+        dst = sqlite3.connect(tmp)
+        with dst:
+            src.backup(dst)
+        dst.close(); src.close()
+        return open(tmp, "rb").read()
+    finally:
+        # R4: plaintext temp snapshot must never survive an interrupted backup
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
 
 
 def do_backup(args):
-    if os.environ.get("GST_ENV") == "production" and not (args.key_file or args.passphrase or os.environ.get("GST_BACKUP_PASSPHRASE")):
+    _key_source = args.key_file or args.passphrase or os.environ.get("GST_BACKUP_PASSPHRASE")
+    if not _key_source and not getattr(args, "allow_plaintext", False):
+        raise SystemExit("encrypted backup required: pass --key-file or --passphrase (plaintext only via explicit --allow-plaintext for local dev)")
+    if not _key_source and os.environ.get("GST_ENV") == "production":
         raise SystemExit("PRODUCTION: plaintext backups are prohibited - pass --key-file or --passphrase (see deploy/ENCRYPTION.md)")
     data = _snapshot_bytes(args.db)
     os.makedirs(args.out, exist_ok=True)
@@ -102,6 +110,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "backups"))
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--passphrase", default=None)
+    ap.add_argument("--allow-plaintext", action="store_true", help="dev only: write a plaintext backup (refused under GST_ENV=production)")
     ap.add_argument("--decrypt", default=None, help="encrypted backup file to decrypt")
     args = ap.parse_args()
     if args.decrypt:

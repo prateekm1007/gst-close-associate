@@ -1,37 +1,47 @@
-"""Independent audit-chain verifier + external checkpoint export (R2 Rule 5).
+"""Independent audit-chain verifier + external checkpoint export (R2/R4).
 
-  python audit_verify.py --db gst.db                 # verify chain, print head
+  python audit_verify.py --db gst.db                 # verify full chain
   python audit_verify.py --db gst.db --checkpoint-out /elsewhere/cp.json
   python audit_verify.py --db gst.db --checkpoint /elsewhere/cp.json
 
-The verifier recomputes the chain from raw rows with its own implementation
-(it does not import server.py), so a compromised server codebase cannot make
-verification pass vacuously. Checkpoint files must be retained OUTSIDE the
-operational database directory; the verifier refuses a checkpoint inside the
-DB directory unless --allow-local-checkpoint is passed.
+R4 strictness: empty entry hashes FAIL; every prev_hash link must match;
+checkpoint verification recomputes the exact historical prefix the checkpoint
+refers to AND its checkpoint_hash, so later events, truncation, alteration,
+deletion or reordering are all detected. The verifier is standalone (does not
+import server.py). Checkpoint files must live outside the DB directory.
 """
 import argparse, hashlib, json, os, sqlite3, sys
 
 
-def recompute(db_path):
+def recompute(db_path, upto_id=None):
     c = sqlite3.connect(db_path)
     c.row_factory = sqlite3.Row
     prev, count, last_id = "", 0, 0
+    q = "SELECT * FROM audit_log" + (f" WHERE id<={int(upto_id)}" if upto_id else "") + " ORDER BY id ASC"
     try:
-        rows = c.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
+        rows = c.execute(q).fetchall()
     except sqlite3.Error as e:
         return {"ok": False, "reason": f"audit_log unreadable: {e}", "upto_id": 0, "head_hash": "", "count": 0}
     for r in rows:
         payload = f"{prev}|{r['firm_id']}|{r['job_id']}|{r['actor']}|{r['action']}|{r['detail']}|{r['created_at']}"
         expect = hashlib.sha256(payload.encode()).hexdigest()
-        if r["entry_hash"] and expect != r["entry_hash"]:
+        if not r["entry_hash"]:
+            return {"ok": False, "reason": f"entry {r['id']} has empty entry_hash", "upto_id": last_id, "head_hash": prev, "count": count}
+        if expect != r["entry_hash"]:
             return {"ok": False, "reason": f"entry {r['id']} altered (hash mismatch)", "upto_id": last_id, "head_hash": prev, "count": count}
         if (r["prev_hash"] or "") != prev:
             return {"ok": False, "reason": f"entry {r['id']} prev-link broken (deleted/reordered)", "upto_id": last_id, "head_hash": prev, "count": count}
-        prev = r["entry_hash"] or expect
+        prev = r["entry_hash"]
         count += 1
         last_id = r["id"]
+    if upto_id and last_id != upto_id:
+        return {"ok": False, "reason": f"prefix truncated: expected upto_id {upto_id}, found {last_id}",
+                "upto_id": last_id, "head_hash": prev, "count": count}
     return {"ok": True, "reason": "", "upto_id": last_id, "head_hash": prev, "count": count}
+
+
+def cp_hash(upto_id, head_hash, count):
+    return hashlib.sha256(f"{upto_id}|{head_hash}|{count}".encode()).hexdigest()
 
 
 def main():
@@ -53,8 +63,7 @@ def main():
             return 2
     if args.checkpoint_out:
         cp = dict(result)
-        cp["checkpoint_hash"] = hashlib.sha256(
-            f"{result['upto_id']}|{result['head_hash']}|{result['count']}".encode()).hexdigest()
+        cp["checkpoint_hash"] = cp_hash(result["upto_id"], result["head_hash"], result["count"])
         os.makedirs(os.path.dirname(os.path.abspath(args.checkpoint_out)), exist_ok=True)
         with open(args.checkpoint_out, "w") as f:
             json.dump(cp, f, indent=2)
@@ -64,11 +73,15 @@ def main():
             print("checkpoint file MISSING", file=sys.stderr)
             return 1
         cp = json.load(open(args.checkpoint))
-        for k in ("upto_id", "head_hash", "count"):
-            if cp.get(k) != result[k]:
-                print(f"checkpoint mismatch on {k}: db={result[k]} checkpoint={cp.get(k)}", file=sys.stderr)
-                return 1
-        print("checkpoint matches database head")
+        expect_hash = cp_hash(cp.get("upto_id"), cp.get("head_hash"), cp.get("count"))
+        if cp.get("checkpoint_hash") != expect_hash:
+            print(f"checkpoint_hash mismatch: stored={cp.get('checkpoint_hash')} recomputed={expect_hash}", file=sys.stderr)
+            return 1
+        prefix = recompute(args.db, upto_id=cp.get("upto_id"))
+        if not prefix["ok"] or prefix["head_hash"] != cp.get("head_hash") or prefix["count"] != cp.get("count"):
+            print(f"checkpoint prefix mismatch: {prefix}", file=sys.stderr)
+            return 1
+        print("checkpoint prefix + hash verified against database")
     return 0
 
 

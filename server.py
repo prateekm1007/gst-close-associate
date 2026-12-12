@@ -39,7 +39,7 @@ from gst_engine import D, q, validate_gstin, gstin_checksum_digit
 AI_WORKER = ai_worker.AIWorker()  # bounded AI layer (R3 s.17); deterministic engine remains authoritative
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(ROOT, "gst.db")
+DB_PATH = os.environ.get("GST_DB_PATH") or os.path.join(ROOT, "gst.db")
 PERIOD = "2026-11"
 MAX_UPLOAD_BYTES = 2_000_000
 SESSION_TTL_HOURS = 12
@@ -192,20 +192,30 @@ def totp_verify(secret_b32, code, last_counter=0, now=None):
     return None
 
 
-def verify_chain_detailed(c):
-    """Recompute the audit hash chain. Detects altered rows (entry_hash),
-    deletion/reordering (prev_hash links). Returns dict with head/count."""
+def verify_chain_detailed(c, upto_id=None):
+    """Recompute the audit hash chain (R4: empty hashes FAIL, correct prev_hash
+    linkage required on every row). With upto_id, verifies the exact historical
+    prefix a checkpoint refers to - later events do not disturb it."""
     prev, count, last_id = "", 0, 0
-    for r in c.execute("SELECT * FROM audit_log ORDER BY id ASC"):
+    q = "SELECT * FROM audit_log" + (f" WHERE id<={int(upto_id)}" if upto_id else "") + " ORDER BY id ASC"
+    for r in c.execute(q):
         expect = sha256_hex(f"{prev}|{r['firm_id']}|{r['job_id']}|{r['actor']}|{r['action']}|{r['detail']}|{r['created_at']}")
-        if r["entry_hash"] and expect != r["entry_hash"]:
+        if not r["entry_hash"]:
+            return {"ok": False, "reason": f"entry {r['id']} has empty entry_hash", "upto_id": last_id, "head_hash": prev, "count": count}
+        if expect != r["entry_hash"]:
             return {"ok": False, "reason": f"entry {r['id']} hash mismatch (altered?)", "upto_id": last_id, "head_hash": prev, "count": count}
         if (r["prev_hash"] or "") != prev:
             return {"ok": False, "reason": f"entry {r['id']} prev_hash mismatch (deleted/reordered?)", "upto_id": last_id, "head_hash": prev, "count": count}
-        prev = r["entry_hash"] or expect
+        prev = r["entry_hash"]
         count += 1
         last_id = r["id"]
+    if upto_id and last_id != upto_id:
+        return {"ok": False, "reason": f"prefix truncated: expected upto_id {upto_id}, found {last_id}", "upto_id": last_id, "head_hash": prev, "count": count}
     return {"ok": True, "reason": "", "upto_id": last_id, "head_hash": prev, "count": count}
+
+
+def checkpoint_hash_for(upto_id, head_hash, count):
+    return sha256_hex(f"{upto_id}|{head_hash}|{count}")
 
 
 SCHEMA = """
@@ -218,6 +228,8 @@ CREATE TABLE IF NOT EXISTS evidence_documents(id TEXT PRIMARY KEY, firm_id TEXT,
   verified_at TEXT DEFAULT '', version INT DEFAULT 1, retention_until TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS ai_decisions(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, worker_action TEXT, provider TEXT,
   input_hash TEXT, output_json TEXT, confidence REAL, accepted INT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS timing_events(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, actor TEXT, kind TEXT,
+  event TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS login_attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, success INT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS password_resets(token_hash TEXT PRIMARY KEY, user_id TEXT, expires_at TEXT, used_at TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS audit_checkpoints(id TEXT PRIMARY KEY, upto_audit_id INT, head_hash TEXT, entry_count INT, checkpoint_hash TEXT, created_by TEXT, created_at TEXT);
@@ -263,13 +275,15 @@ MIGRATIONS = {
     "sessions": [("last_seen_at", "TEXT DEFAULT ''"), ("scope", "TEXT DEFAULT 'full'")],
     "login_attempts": [("ip", "TEXT DEFAULT ''")],
     "audit_checkpoints": [("firm_id", "TEXT DEFAULT ''")],
-    "clients": [("is_qrmp", "INT DEFAULT 0"), ("whatsapp_opt_in", "INT DEFAULT 0"), ("contact_verified", "INT DEFAULT 0")],
+    "clients": [("is_qrmp", "INT DEFAULT 0"), ("whatsapp_opt_in", "INT DEFAULT 0"), ("contact_verified", "INT DEFAULT 0"),
+                ("legal_hold", "INT DEFAULT 0")],
     "jobs": [("data_hash", "TEXT"), ("attempt_count", "INT DEFAULT 0"), ("last_error", "TEXT")],
     "documents": [("version_no", "INT DEFAULT 1")],
     "exceptions": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence_ref", "TEXT DEFAULT ''"), ("updated_at", "TEXT"),
                    ("evidence_id", "TEXT DEFAULT ''"), ("ai_explanation", "TEXT DEFAULT ''"), ("ai_needs_review", "INT DEFAULT 0")],
     "communications": [("event_id", "TEXT DEFAULT ''"), ("attempts", "INT DEFAULT 0"), ("last_error", "TEXT DEFAULT ''"),
-                       ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'")],
+                       ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'"),
+                       ("claimed_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
     "audit_log": [("prev_hash", "TEXT DEFAULT ''"), ("entry_hash", "TEXT DEFAULT ''")],
     "invoices": [("cess", "TEXT DEFAULT '0'"), ("doc_type", "TEXT DEFAULT 'INV'"), ("ims_status", "TEXT DEFAULT ''"),
                  ("itc_category", "TEXT DEFAULT ''"), ("place_of_supply", "TEXT DEFAULT ''"),
@@ -282,7 +296,9 @@ MIGRATIONS = {
                  ("itc_category_applicable", "TEXT DEFAULT ''"), ("boe_no", "TEXT DEFAULT ''"),
                  ("import_igst_ref", "TEXT DEFAULT ''"), ("isd_document_ref", "TEXT DEFAULT ''"),
                  ("blocked_credit_flag", "TEXT DEFAULT ''"), ("rcm_payment_ref", "TEXT DEFAULT ''"),
-                 ("original_invoice_date", "TEXT DEFAULT ''")],
+                 ("original_invoice_date", "TEXT DEFAULT ''"),
+                 ("blocked_category", "TEXT DEFAULT ''"), ("blocked_source", "TEXT DEFAULT ''"),
+                 ("blocked_rule_version", "TEXT DEFAULT ''"), ("blocked_reviewer", "TEXT DEFAULT ''")],
     "recon_results": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence", "TEXT DEFAULT ''")],
 }
 
@@ -324,21 +340,33 @@ def verify_chain(c):
 
 
 def due_date_for(period, is_qrmp=False, state_code=""):
-    return gst_engine.filing_schedule(period, bool(is_qrmp), state_code)["gstr3b_due"]
+    """Job due date: QRMP M1/M2 jobs are PMT-06 payment jobs (25th of following
+    month); M3/monthly jobs are return jobs (GSTR-3B deadline)."""
+    sched = gst_engine.filing_schedule(period, bool(is_qrmp), state_code)
+    if is_qrmp:
+        m = int(period.split("-")[1])
+        if (m - 1) % 3 + 1 in (1, 2):
+            return sched["pmt06_due"]
+    return sched["gstr3b_due"]
 
 
 def current_period(today=None):
-    """The tax period currently being closed = previous calendar month (UTC)."""
-    t = today or utcnow().date()
-    y, m = t.year, t.month
+    """The tax period currently being closed = previous calendar month in
+    Asia/Kolkata (R4: statutory calendar is IST-based, not UTC)."""
+    if today is None:
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    y, m = today.year, today.month
     return f"{y - (m == 1):04d}-{(m - 2) % 12 + 1:02d}"
 
 
 def validate_period(period):
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period or ""):
         return "period must be YYYY-MM with month 01-12"
-    if period > current_period():
-        return "period is in the future relative to the current filing month"
+    from zoneinfo import ZoneInfo
+    now_m = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m")
+    if period > now_m:
+        return "period is in the future relative to the current calendar month (Asia/Kolkata)"
     return None
 
 
@@ -473,13 +501,16 @@ def seed_demo(c, demo_mode=False):
         _ingest_csv(c, "firm-sharma", "job-cl-acme-2026-11", "gstr2b", f.read(), "gstr2b.csv", "system:seed")
     _run_reconciliation(c, "firm-sharma", "job-cl-acme-2026-11", "system:seed")
     c.commit()
+    enrich_exceptions(c, "firm-sharma", "job-cl-acme-2026-11", actor="system:seed")
+    c.commit()
 
 
 INV_FIELDS = ["invoice_no", "date", "supplier_gstin", "supplier_name", "taxable", "cgst", "sgst", "igst", "total",
               "gst_rate", "cess", "doc_type", "ims_status", "itc_category", "place_of_supply", "recipient_gstin",
               "rcm_flag", "rcm_tax_paid", "import_flag", "isd_flag", "is_amendment", "amends_invoice_no", "original_invoice_no",
               "source_level", "ims_applicable", "itc_category_applicable", "boe_no", "import_igst_ref",
-              "isd_document_ref", "blocked_credit_flag", "rcm_payment_ref", "original_invoice_date"]
+              "isd_document_ref", "blocked_credit_flag", "rcm_payment_ref", "original_invoice_date",
+              "blocked_category", "blocked_source", "blocked_rule_version", "blocked_reviewer"]
 
 
 def _doc_version(c, firm_id, job_id, kind):
@@ -520,7 +551,33 @@ def _normalize_row_keys(r):
     return out
 
 
+class PeriodMismatchError(ValueError):
+    pass
+
+
+def _normalize_declared_period(v):
+    v = str(v or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}", v):
+        return v
+    if re.fullmatch(r"\d{6}", v):  # MMYYYY portal style, e.g. 112026
+        return f"{v[2:]}-{v[:2]}"
+    if re.fullmatch(r"\d{4}", v):
+        return None
+    for fmt in ("%b-%Y", "%B-%Y", "%b%Y", "%B%Y"):
+        try:
+            from datetime import datetime as _dt
+            return _dt.strptime(v.title(), fmt).strftime("%Y-%m")
+        except Exception:
+            continue
+    return None
+
+
 def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content_hash, meta=None):
+    declared = _normalize_declared_period((meta or {}).get("declared_period")) if meta else None
+    if declared:
+        job_row = c.execute("SELECT period FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if job_row and declared != job_row["period"]:
+            raise PeriodMismatchError(f"declared tax period {declared} does not match job period {job_row['period']}")
     invalidate_approval(c, firm_id, job_id, actor, "financial records changed (re-upload)")
     version = _doc_version(c, firm_id, job_id, source)
     doc_id = str(uuid.uuid4())
@@ -543,9 +600,9 @@ def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content
     return len(rows)
 
 
-def _ingest_csv(c, firm_id, job_id, source, text, filename, actor):
+def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None):
     rows = parse_csv_rows(text)
-    return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "csv", sha256_hex(text))
+    return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "csv", sha256_hex(text), meta)
 
 
 def _ingest_json(c, firm_id, job_id, source, text, filename, actor):
@@ -576,10 +633,15 @@ def _ingest_json(c, firm_id, job_id, source, text, filename, actor):
     rows = [r for r in rows if r.get("invoice_no")]
     if not rows:
         raise ValueError("no invoice rows found in JSON document")
+    if not meta.get("declared_period"):
+        for k in ("retPeriod", "period", "fp"):
+            if meta.get(k):
+                meta["declared_period"] = meta[k]
+                break
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "json", sha256_hex(text), meta)
 
 
-def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor):
+def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None):
     """Minimal stdlib XLSX reader (shared strings + first sheet). Legacy .xls
     binary format is intentionally unsupported - ask for .xlsx/CSV/JSON."""
     import zipfile
@@ -588,6 +650,19 @@ def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor):
         zf = zipfile.ZipFile(io.BytesIO(raw))
     except Exception:
         raise ValueError("file is not a valid .xlsx (zip) workbook")
+    # R4 Excel hardening: entry count, compressed/uncompressed size, expansion ratio
+    infos = zf.infolist()
+    if len(infos) > 200:
+        raise ValueError("workbook has too many zip entries")
+    total_uncompressed = 0
+    for info in infos:
+        if info.file_size > 10_000_000:
+            raise ValueError("zip entry exceeds uncompressed size limit")
+        total_uncompressed += info.file_size
+        if info.compress_size > 0 and info.file_size > 1_000_000 and info.file_size / max(info.compress_size, 1) > 100:
+            raise ValueError("zip entry expansion ratio too high (possible zip bomb)")
+    if total_uncompressed > 20_000_000:
+        raise ValueError("workbook uncompressed size exceeds limit")
     ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
     shared = []
     if "xl/sharedStrings.xml" in zf.namelist():
@@ -616,6 +691,12 @@ def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor):
         grid.append(cells)
     if not grid:
         raise ValueError("worksheet is empty")
+    if len(grid) > 5000:
+        raise ValueError("worksheet exceeds row limit (5000)")
+    if any(len(r) > 64 for r in grid):
+        raise ValueError("worksheet exceeds column limit (64)")
+    if len(shared) > 100000:
+        raise ValueError("shared string table too large")
     # map header labels through the alias table
     canon_headers = []
     for h in grid[0]:
@@ -631,7 +712,7 @@ def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor):
                 r[canon] = str(cells[i]).strip()
         if r.get("invoice_no"):
             rows.append(r)
-    return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "excel", sha256_hex(raw))
+    return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "excel", sha256_hex(raw), meta)
 
 
 def fingerprint(exc):
@@ -689,14 +770,36 @@ def _run_reconciliation(c, firm_id, job_id, actor):
         return [{k: r[k] for k in r.keys() if k not in ("id", "firm_id", "job_id", "source", "document_id", "document_version")}
                 for r in c.execute("SELECT * FROM invoices WHERE job_id=? AND source=?", (job_id, source))]
 
-    # cross-period duplicate keys: same client's other-period invoices
-    prior = set()
-    for r in c.execute("SELECT i.* FROM invoices i JOIN jobs j ON j.id=i.job_id WHERE i.firm_id=? AND j.client_id=? AND j.id!=?",
-                       (firm_id, job["client_id"], job_id)):
-        prior.add(gst_engine.match_key({k: r[k] for k in r.keys()}))
-
+    # R4 cross-period sets (distinct histories - a portal appearance is NOT a claim):
+    #  prior_books = earlier book entries; prior_portal = earlier 2B appearances;
+    #  prior_claimed = books in jobs that were CA-approved (valid snapshot) or filed.
+    claimed_jobs = {r["id"] for r in c.execute(
+        "SELECT j.id FROM jobs j WHERE j.firm_id=? AND j.client_id=? AND j.id!=?"
+        " AND (j.status IN ('filed','closed') OR EXISTS(SELECT 1 FROM approvals a WHERE a.job_id=j.id AND a.invalidated_at IS NULL))",
+        (firm_id, job["client_id"], job_id))}
+    prior_books, prior_portal, prior_claimed = set(), set(), set()
+    for r in c.execute("SELECT i.*, j.id AS _job FROM invoices i JOIN jobs j ON j.id=i.job_id"
+                       " WHERE i.firm_id=? AND j.client_id=? AND j.id!=?", (firm_id, job["client_id"], job_id)):
+        k = gst_engine.match_key({kk: r[kk] for kk in r.keys() if not kk.startswith("_")})
+        if r["source"] == "books":
+            prior_books.add(k)
+            if r["_job"] in claimed_jobs:
+                prior_claimed.add(k)
+        elif r["source"] in ("gstr2b", "gstr2bq"):
+            prior_portal.add(k)
+    # verified-evidence invoice keys (import/ISD verified amounts)
+    verified_keys = set()
+    for doc in c.execute("SELECT * FROM evidence_documents WHERE job_id=? AND verified_at!=''", (job_id,)):
+        if doc["exception_id"]:
+            ex = c.execute("SELECT * FROM exceptions WHERE id=?", (doc["exception_id"],)).fetchone()
+            if ex:
+                verified_keys.add(gst_engine.match_key({"supplier_gstin": ex["supplier_gstin"],
+                                                        "invoice_no": ex["invoice_no"], "doc_type": ex["doc_type"]}))
+    portal_rows = load("gstr2b") + load("gstr2bq")
     results, exceptions, summary = gst_engine.reconcile(
-        load("books"), load("gstr2b"), client["state_code"], client["gstin"], prior_period_keys=prior)
+        load("books"), portal_rows, client["state_code"], client["gstin"],
+        prior_book_keys=prior_books, prior_claimed_keys=prior_claimed,
+        prior_portal_keys=prior_portal, verified_evidence_keys=verified_keys)
     data_hash = _data_hash(c, job_id)
 
     c.execute("DELETE FROM recon_results WHERE job_id=?", (job_id,))
@@ -730,19 +833,8 @@ def _run_reconciliation(c, firm_id, job_id, actor):
         if fp not in new_fps and ex["status"] in ("open", "awaiting_verification"):
             c.execute("UPDATE exceptions SET status='cleared', resolution_note='Cleared by reconciliation rerun (no longer raised)',"
                       " updated_at=datetime('now') WHERE id=?", (ex["id"],))
-    # Bounded AI enrichment: explanations only (never eligibility/transitions).
-    # Every AI output is schema-validated by ai_worker and recorded in ai_decisions.
-    try:
-        for ex in c.execute("SELECT * FROM exceptions WHERE job_id=? AND status='open' AND (ai_explanation='' OR ai_explanation IS NULL)", (job_id,)):
-            out = AI_WORKER.execute_tool("explain_exception", {"exception": dict(ex)})
-            c.execute("UPDATE exceptions SET ai_explanation=?, ai_needs_review=? WHERE id=?",
-                      (json.dumps(out), 1 if out.get("needs_human_review") else 0, ex["id"]))
-            c.execute("INSERT INTO ai_decisions VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
-                      (str(uuid.uuid4()), firm_id, job_id, "explain_exception", out.get("provider", ""),
-                       sha256_hex(f"{ex['fingerprint']}|{ex['evidence']}"), json.dumps(out),
-                       float(out.get("confidence") or 0), 1 if out.get("accepted") else 0))
-    except Exception:
-        pass  # AI enrichment must never break deterministic reconciliation
+    # R4 s.9.2: AI enrichment deliberately NOT in this financial transaction.
+    # Callers invoke enrich_exceptions() after commit (see upload/rerun paths + scheduler).
     c.execute("DELETE FROM summaries WHERE job_id=?", (job_id,))
     c.execute("INSERT INTO summaries VALUES(?,?,?,datetime('now'))", (job_id, firm_id, json.dumps(summary)))
     seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 s FROM recon_runs WHERE job_id=?", (job_id,)).fetchone()["s"]
@@ -763,6 +855,71 @@ def _run_reconciliation(c, firm_id, job_id, actor):
     audit(c, firm_id, job_id, actor, "reconciliation_run",
           f"seq={seq} matched={summary['matched']}/{summary['books_count']} blocking={open_blocking} status={new_status}")
     return summary
+
+
+def enrich_exceptions(c, firm_id, job_id, actor="system:ai-worker"):
+    """Post-commit AI enrichment (R4 s.9.2): runs OUTSIDE the financial write
+    transaction, in its own commit. Explanations only - never eligibility,
+    transitions, or approvals. Every decision is audited in ai_decisions."""
+    n = 0
+    for ex in c.execute("SELECT * FROM exceptions WHERE job_id=? AND status='open' AND (ai_explanation='' OR ai_explanation IS NULL)", (job_id,)):
+        try:
+            out = AI_WORKER.execute_tool("explain_exception", {"exception": dict(ex)})
+        except Exception:
+            continue
+        c.execute("UPDATE exceptions SET ai_explanation=?, ai_needs_review=? WHERE id=?",
+                  (json.dumps(out), 1 if out.get("needs_human_review") else 0, ex["id"]))
+        c.execute("INSERT INTO ai_decisions VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
+                  (str(uuid.uuid4()), firm_id, job_id, "explain_exception", out.get("provider", ""),
+                   sha256_hex(f"{ex['fingerprint']}|{ex['evidence']}"), json.dumps(out),
+                   float(out.get("confidence") or 0), 1 if out.get("accepted") else 0))
+        n += 1
+    if n:
+        audit(c, firm_id, job_id, actor, "ai_enrichment_completed", f"explained={n} provider={getattr(AI_WORKER.provider, 'name', '')}")
+    return n
+
+
+def _delete_job_data(c, firm_id, job_id):
+    """Cascade-delete a job's data INCLUDING evidence files and AI records (R4 s.8)."""
+    for doc in c.execute("SELECT storage_path FROM evidence_documents WHERE job_id=?", (job_id,)):
+        try:
+            os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
+        except Exception:
+            pass
+    for t in ("evidence_documents", "ai_decisions", "timing_events", "invoices", "documents", "exceptions",
+              "communications", "recon_results", "summaries", "recon_runs", "approvals"):
+        c.execute(f"DELETE FROM {t} WHERE job_id=?", (job_id,))
+    c.execute("DELETE FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id))
+
+
+def retention_sweep(c, actor="system:retention"):
+    """Scheduled retention (R4 s.8): expire evidence past retention_until and
+    purge closed jobs older than GST_RETENTION_MONTHS - never legal-held clients.
+    Idempotent: re-running deletes nothing further."""
+    now_s = utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    ev_deleted = 0
+    for doc in c.execute("SELECT ed.*, cl.legal_hold FROM evidence_documents ed JOIN clients cl ON cl.id=ed.client_id"
+                         " WHERE ed.retention_until!='' AND ed.retention_until<? AND cl.legal_hold=0", (now_s,)):
+        try:
+            os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
+        except Exception:
+            pass
+        c.execute("DELETE FROM evidence_documents WHERE id=?", (doc["id"],))
+        audit(c, doc["firm_id"], doc["job_id"], actor, "evidence_retention_expired_deleted", f"doc={doc['id']}")
+        ev_deleted += 1
+    months = int(os.environ.get("GST_RETENTION_MONTHS", "24"))
+    cur = current_period()
+    y, m = map(int, cur.split("-"))
+    total = y * 12 + m - months
+    cutoff = f"{(total - 1) // 12:04d}-{(total - 1) % 12 + 1:02d}"
+    purged = 0
+    for job in c.execute("SELECT j.id,j.firm_id FROM jobs j JOIN clients cl ON cl.id=j.client_id"
+                         " WHERE j.status='closed' AND j.period<? AND cl.legal_hold=0", (cutoff,)):
+        _delete_job_data(c, job["firm_id"], job["id"])
+        audit(c, job["firm_id"], None, actor, "retention_purge_closed_job", f"job={job['id']} cutoff={cutoff}")
+        purged += 1
+    c.commit()
+    return {"evidence_deleted": ev_deleted, "closed_jobs_purged": purged}
 
 
 def can_access_client(c, user, client_id):
@@ -813,11 +970,14 @@ def job_detail(c, firm_id, job, for_package=False):
         "id": jid, "client_id": job["client_id"], "client_name": job["client_name"], "period": job["period"],
         "status": job["status"], "due_date": job["due_date"],
         "schedule": gst_engine.filing_schedule(job["period"], bool(job.get("is_qrmp")), job.get("state_code", "")),
+        "obligations": gst_engine.quarterly_obligations(job["period"], bool(job.get("is_qrmp")), job.get("state_code", "")),
+        "obligation_kind": (gst_engine.quarterly_obligations(job["period"], bool(job.get("is_qrmp")), job.get("state_code", ""))[0]["kind"]),
         "human_interventions": job["human_interventions"], "reviewer_minutes": job["reviewer_minutes"],
         "reviewer_minutes_estimated_counter": job["reviewer_minutes"],
         "interventions_breakdown": _audit_metrics(c, firm_id, jid),
         "approved_by": job["approved_by"], "filing_ack": job["filing_ack"], "data_hash": job.get("data_hash"),
         "attempt_count": job.get("attempt_count", 0), "last_error": job.get("last_error"),
+        "ai_provider": getattr(AI_WORKER.provider, "name", ""), "ai_mode": AI_WORKER.mode,
         "contact": {"name": job["contact_name"], "email": job["contact_email"], "phone": job["contact_phone"]},
         "summary": summary, "results": [dict(r) for r in c.execute("SELECT * FROM recon_results WHERE job_id=? ORDER BY invoice_no", (jid,))],
         "exceptions": excs,
@@ -871,7 +1031,7 @@ def _apply_client_response(c, firm_id, job, actor_label, note, evidence_ref, eve
     return n
 
 
-def _audit_metrics(c, firm_id, job_id=None):
+def _audit_metrics(c, firm_id, job_id=None, user=None):
     """Measured operational metrics from the audit trail (R3 s.16).
     Interventions are counted from actual audited human actions on jobs -
     not just resolves/approvals. Reviewer minutes are measured from gaps
@@ -882,6 +1042,11 @@ def _audit_metrics(c, firm_id, job_id=None):
     args = [firm_id]
     if job_id:
         sql += " AND job_id=?"; args.append(job_id)
+    elif user is not None and user["role"] == "staff":
+        # staff metrics scoped to assigned clients only (same denominator as jobs count)
+        sql += (" AND EXISTS(SELECT 1 FROM jobs j JOIN user_clients uc ON uc.client_id=j.client_id"
+                " WHERE j.id=audit_log.job_id AND uc.user_id=?)")
+        args.append(user["id"])
     rows = [dict(r) for r in c.execute(sql + " ORDER BY id ASC", args)]
     role_by_email = {r["email"]: r["role"] for r in c.execute("SELECT email,role FROM users WHERE firm_id=?", (firm_id,))}
     automated_prefixes = ("system:", "client-coordinator", "provider-webhook")
@@ -920,9 +1085,50 @@ def _audit_metrics(c, firm_id, job_id=None):
                 if 0 <= gap <= 1800:
                     measured_seconds += gap
             prev = dt
+    # explicit task timing (R4 s.9.1): measured active work from start/stop events,
+    # client wait from awaiting_client transition intervals in the audit trail.
+    tsql = "SELECT * FROM timing_events WHERE firm_id=?"
+    targs = [firm_id]
+    if job_id:
+        tsql += " AND job_id=?"; targs.append(job_id)
+    active_seconds = 0
+    open_starts = {}
+    for t in c.execute(tsql + " ORDER BY created_at, id", targs):
+        key = (t["actor"], t["kind"], t["job_id"])
+        try:
+            dt = datetime.strptime((t["created_at"] or "")[:19], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            continue
+        if t["event"] == "start":
+            open_starts.setdefault(key, []).append(dt)
+        elif t["event"] == "stop" and open_starts.get(key):
+            started = open_starts[key].pop(0)
+            active_seconds += max(0.0, (dt - started).total_seconds())
+    client_wait = 0.0
+    waiting_since = {}
+    for r in rows:
+        if r["action"] != "status_transition":
+            continue
+        detail = r.get("detail") or ""
+        jid_r = None
+        # job_id is available on rows fetched with job filter only via detail parse fallback:
+        m_to = "->awaiting_client " in detail
+        m_from = detail.startswith("awaiting_client->")
+        key = r.get("job_id")
+        try:
+            dt = datetime.strptime((r["created_at"] or "")[:19], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            continue
+        if m_to:
+            waiting_since[key] = dt
+        elif m_from and key in waiting_since:
+            client_wait += max(0.0, (dt - waiting_since.pop(key)).total_seconds())
     return {"breakdown": breakdown,
             "human_interventions_total": breakdown["staff"] + breakdown["ca"] + breakdown["other_human"],
-            "reviewer_minutes_measured": round(measured_seconds / 60.0, 1)}
+            "reviewer_minutes_measured": round(measured_seconds / 60.0, 1),
+            "measured_active_seconds": round(active_seconds, 1),
+            "client_wait_seconds": round(client_wait, 1),
+            "estimated_time_saved": None}  # explicitly not claimed (no baseline study)
 
 
 def csv_cell(v):
@@ -1096,23 +1302,28 @@ class Handler(BaseHTTPRequestHandler):
                                     " WHERE r.firm_id=? AND r.status='MATCHED' " + ("" if user["role"] == "ca" else
                                     "AND EXISTS(SELECT 1 FROM user_clients uc WHERE uc.client_id=cl.id AND uc.user_id=?)"),
                                     (firm,) if user["role"] == "ca" else (firm, user["id"])).fetchone()["n"]
-                _am = _audit_metrics(c, firm)
+                _am = _audit_metrics(c, firm, user=user)
                 return self.send_json({
                     "jobs": jobs["n"], "open_exceptions": exc["n"] or 0, "blocking": int(exc["b"] or 0),
                     "human_interventions_total": _am["human_interventions_total"],
                     "interventions_breakdown": _am["breakdown"],
                     "reviewer_minutes_total": _am["reviewer_minutes_measured"],
                     "reviewer_minutes_measured": _am["reviewer_minutes_measured"],
+                    "measured_active_seconds": _am["measured_active_seconds"],
+                    "client_wait_seconds": _am["client_wait_seconds"],
+                    "estimated_time_saved": None,
                     "reviewer_minutes_estimated_counter": jobs["mins"],
                     "books_invoices": total_inv, "matched": matched,
                     "match_rate": round(100.0 * matched / total_inv, 1) if total_inv else None,
-                    "interventions_per_client": round((jobs["hi"] or 0) / jobs["n"], 2) if jobs["n"] else 0,
+                    "interventions_per_client": round(_am["human_interventions_total"] / jobs["n"], 2) if jobs["n"] else 0,
                 })
             if parts == ["api", "admin", "security-events"]:
                 if user["role"] != "ca":
                     return self.send_json({"error": "CA only"}, 403)
+                # R4: firm-scoped only - unattributable 'auth-unknown' attempts are
+                # never exposed to any firm (platform-operator visibility only)
                 rows = [dict(r) for r in c.execute(
-                    "SELECT id,actor,action,detail,created_at FROM audit_log WHERE (firm_id=? OR firm_id='auth-unknown')"
+                    "SELECT id,actor,action,detail,created_at FROM audit_log WHERE firm_id=?"
                     " AND (action LIKE 'login%' OR action LIKE 'password_%' OR action LIKE 'mfa%' OR action LIKE 'sessions_%'"
                     " OR action LIKE 'webhook%' OR action LIKE 'csrf%' OR action LIKE 'bootstrap%')"
                     " ORDER BY id DESC LIMIT 100", (firm,))]
@@ -1332,12 +1543,32 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"enabled": True, "recovery_codes": codes})
 
             if parts == ["api", "auth", "mfa", "disable"]:
-                if not verify_password(data.get("password") or "", user["password_hash"] or ""):
-                    return self.send_json({"error": "password confirmation required"}, 401)
+                # R4: password-only disabling is prohibited - require TOTP or recovery-code step-up
+                accepted = totp_verify(user["mfa_secret"] or "", data.get("totp") or data.get("mfa_code") or "",
+                                       int(user["mfa_last_counter"] or 0))
+                recovery = (data.get("recovery_code") or "").strip()
+                if accepted is None and recovery:
+                    rh = c.execute("SELECT * FROM mfa_recovery_codes WHERE user_id=? AND code_hash=? AND used_at=''",
+                                   (user["id"], sha256_hex(recovery.upper()))).fetchone()
+                    if rh:
+                        c.execute("UPDATE mfa_recovery_codes SET used_at=datetime('now') WHERE id=?", (rh["id"],))
+                        accepted = -1
+                if accepted is None:
+                    audit(c, firm, None, actor, "mfa_disable_rejected_no_stepup", "")
+                    c.commit()
+                    return self.send_json({"error": "MFA step-up required (current TOTP or recovery code); password alone is insufficient", "code": "STEPUP_REQUIRED"}, 403)
+                if accepted > 0:
+                    c.execute("UPDATE users SET mfa_last_counter=? WHERE id=?", (accepted, user["id"]))
                 c.execute("UPDATE users SET mfa_enabled=0, mfa_secret='', mfa_pending_secret='' WHERE id=?", (user["id"],))
-                audit(c, firm, None, actor, "mfa_disabled", "")
+                c.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))  # revoke everything; CA must re-login into enroll-only
+                audit(c, firm, None, actor, "mfa_disabled_stepup", "all_sessions_revoked re_enrollment_required_for_ca")
                 c.commit()
-                return self.send_json({"enabled": False})
+                self.send_response(200)
+                self.send_header("Set-Cookie", f"gst_session=; {self.cookie_flags()}; Max-Age=0")
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"enabled":false,"sessions_revoked":true}')
+                return
 
             if parts == ["api", "admin", "revoke-sessions"]:
                 if user["role"] != "ca":
@@ -1367,7 +1598,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "CA only"}, 403)
                 det = verify_chain_detailed(c)
                 created = utcnow().strftime("%Y-%m-%d %H:%M:%S")
-                cp_hash = sha256_hex(f"{det['upto_id']}|{det['head_hash']}|{det['count']}|{created}")
+                cp_hash = checkpoint_hash_for(det["upto_id"], det["head_hash"], det["count"])
                 cid = str(uuid.uuid4())
                 c.execute("INSERT INTO audit_checkpoints(id,upto_audit_id,head_hash,entry_count,checkpoint_hash,created_by,firm_id,created_at)"
                           " VALUES(?,?,?,?,?,?,?,?)",
@@ -1382,6 +1613,9 @@ class Handler(BaseHTTPRequestHandler):
                 gstin = (data.get("gstin") or "").upper().strip()
                 if gstin and not validate_gstin(gstin)[0]:
                     return self.send_json({"error": "client GSTIN invalid: " + validate_gstin(gstin)[1]}, 422)
+                _state = (data.get("state_code") or "").strip()
+                if gstin and _state and _state != gstin[:2]:
+                    return self.send_json({"error": f"state_code {_state} does not match GSTIN state {gstin[:2]}"}, 422)
                 is_qrmp = 1 if str(data.get("is_qrmp", "")).lower() in ("1", "true", "y", "yes") or data.get("is_qrmp") is True else 0
                 cid = "cl-" + uuid.uuid4().hex[:8]
                 c.execute("INSERT INTO clients(id,firm_id,name,gstin,state_code,contact_name,contact_email,contact_phone,is_qrmp,created_at)"
@@ -1418,15 +1652,27 @@ class Handler(BaseHTTPRequestHandler):
                 c.commit()
                 return self.send_json({"job_id": jid}, 201)
 
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "clients" and parts[3] == "legal-hold":
+                if user["role"] != "ca":
+                    return self.send_json({"error": "CA only"}, 403)
+                client = c.execute("SELECT * FROM clients WHERE id=? AND firm_id=?", (parts[2], firm)).fetchone()
+                if not client:
+                    return self.send_json({"error": "client not found"}, 404)
+                hold = 1 if data.get("hold") else 0
+                c.execute("UPDATE clients SET legal_hold=? WHERE id=?", (hold, parts[2]))
+                audit(c, firm, None, actor, "legal_hold_changed", f"client={parts[2]} hold={hold}")
+                c.commit()
+                return self.send_json({"legal_hold": bool(hold)})
+
             if parts == ["api", "admin", "purge-closed"]:
                 if user["role"] != "ca":
                     return self.send_json({"error": "CA only"}, 403)
                 before = data.get("before_period", "0000-00")
-                jobs = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE firm_id=? AND status='closed' AND period<?", (firm, before))]
+                jobs = [r["id"] for r in c.execute(
+                    "SELECT j.id FROM jobs j JOIN clients cl ON cl.id=j.client_id"
+                    " WHERE j.firm_id=? AND j.status='closed' AND j.period<? AND cl.legal_hold=0", (firm, before))]
                 for jid in jobs:
-                    for t in ("invoices", "documents", "exceptions", "communications", "recon_results", "summaries", "recon_runs", "approvals"):
-                        c.execute(f"DELETE FROM {t} WHERE job_id=?", (jid,))
-                    c.execute("DELETE FROM jobs WHERE id=?", (jid,))
+                    _delete_job_data(c, firm, jid)
                 audit(c, firm, None, actor, "retention_purge_closed_jobs", f"before={before} purged={len(jobs)}")
                 c.commit()
                 return self.send_json({"purged": len(jobs)})
@@ -1479,12 +1725,18 @@ class Handler(BaseHTTPRequestHandler):
                     if not re.fullmatch(r"[A-Za-z0-9_.\- ]+", safe_name or ""):
                         return self.send_json({"error": "unsafe filename"}, 422)
                     _fmt = (data.get("format") or "").lower()
-                    _source = data.get("source") or ("gstr2b" if kind.startswith("gstr2b") else "books")
+                    _source = data.get("source") or ("gstr2bq" if kind.startswith("gstr2bq") else "gstr2b" if kind.startswith("gstr2b") else "books")
                     _is_json = _fmt == "json" or kind.endswith("_json")
                     _is_excel = _fmt == "excel" or kind.startswith("excel")
-                    if _is_excel or kind in ("books", "gstr2b", "books_json", "gstr2b_json") or _fmt in ("csv", "json", "excel"):
-                        if _source not in ("books", "gstr2b"):
-                            return self.send_json({"error": "source must be books|gstr2b"}, 422)
+                    _declared_meta = {"declared_period": data.get("declared_period")} if data.get("declared_period") else None
+                    if _is_excel or kind in ("books", "gstr2b", "gstr2bq", "books_json", "gstr2b_json", "gstr2bq_json") or _fmt in ("csv", "json", "excel"):
+                        if _source not in ("books", "gstr2b", "gstr2bq"):
+                            return self.send_json({"error": "source must be books|gstr2b|gstr2bq"}, 422)
+                        # R4 QRMP: no monthly GSTR-2B in M1/M2 - portal data arrives as GSTR-2BQ at quarter end
+                        if _source in ("gstr2b", "gstr2bq") and job.get("is_qrmp"):
+                            _miq = (int(job["period"].split("-")[1]) - 1) % 3 + 1
+                            if _miq in (1, 2):
+                                return self.send_json({"error": "QRMP taxpayers have no monthly GSTR-2B in M1/M2; ingest GSTR-2BQ on the quarter-end (M3) job", "code": "QRMP_NO_MONTHLY_PORTAL"}, 409)
                         try:
                             if _is_excel:
                                 if not safe_name.lower().endswith(".xlsx"):
@@ -1495,7 +1747,7 @@ class Handler(BaseHTTPRequestHandler):
                                     return self.send_json({"error": "content_base64 invalid"}, 422)
                                 if len(_raw) > MAX_UPLOAD_BYTES:
                                     return self.send_json({"error": "upload exceeds limit"}, 413)
-                                n = _ingest_excel(c, firm, jid, _source, _raw, safe_name, actor)
+                                n = _ingest_excel(c, firm, jid, _source, _raw, safe_name, actor, _declared_meta)
                             elif _is_json:
                                 if not safe_name.lower().endswith(".json"):
                                     return self.send_json({"error": "JSON upload must be a .json file"}, 422)
@@ -1503,7 +1755,19 @@ class Handler(BaseHTTPRequestHandler):
                             else:
                                 if not safe_name.lower().endswith(".csv"):
                                     return self.send_json({"error": "CSV upload must be a .csv file"}, 422)
-                                n = _ingest_csv(c, firm, jid, _source, text, safe_name, actor)
+                                n = _ingest_csv(c, firm, jid, _source, text, safe_name, actor, _declared_meta)
+                        except PeriodMismatchError as pe:
+                            c.rollback()
+                            # quarantine: record the document + audit, ingest nothing
+                            _ver = _doc_version(c, firm, jid, _source)
+                            c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,created_at)"
+                                      " VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
+                                      (str(uuid.uuid4()), firm, jid, safe_name, _source, sha256_hex(text or ""),
+                                       json.dumps({"period_status": "mismatch_quarantined", "detail": str(pe)}),
+                                       json.dumps({"rows": 0.0}), _ver))
+                            audit(c, firm, jid, actor, "import_quarantined_period_mismatch", str(pe))
+                            c.commit()
+                            return self.send_json({"error": str(pe), "code": "PERIOD_MISMATCH", "quarantined": True}, 409)
                         except ValueError as ve:
                             c.rollback()
                             return self.send_json({"error": str(ve)}, 422)
@@ -1518,6 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
                             c.commit()
                             return self.send_json({"error": "reconciliation failed; data retained, use retry-reconciliation", "detail": str(ex)[:200]}, 500)
                         c.commit()
+                        enrich_exceptions(c, firm, jid); c.commit()
                         return self.send_json({"rows": n, "summary": summary, "status": self.new_status(c, jid)})
                     elif kind == "invoice_text":
                         if not safe_name.lower().endswith(".txt"):
@@ -1557,6 +1822,7 @@ class Handler(BaseHTTPRequestHandler):
                         audit(c, firm, jid, actor, "reconciliation_failed", str(ex)[:300]); c.commit()
                         return self.send_json({"error": "reconciliation failed; use retry-reconciliation", "detail": str(ex)[:200]}, 500)
                     c.commit()
+                    enrich_exceptions(c, firm, jid); c.commit()
                     return self.send_json({"summary": summary, "status": self.new_status(c, jid)})
 
                 if action == "retry-reconciliation":
@@ -1570,6 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "retry failed", "detail": str(ex)[:200]}, 500)
                     audit(c, firm, jid, actor, "reconciliation_retry_recovered", "resumed from stored documents")
                     c.commit()
+                    enrich_exceptions(c, firm, jid); c.commit()
                     return self.send_json({"summary": summary, "status": self.new_status(c, jid), "recovered": True})
 
                 if action == "request-documents":
@@ -1704,6 +1971,17 @@ class Handler(BaseHTTPRequestHandler):
                     audit(c, firm, jid, actor, "exception_resolved", f"{note} | evidence={evidence_ref}")
                     c.commit()
                     return self.send_json({"resolved": True, "status": self.new_status(c, jid)})
+
+                if action == "timing":
+                    kind = data.get("kind") or "staff_work"
+                    event = data.get("event") or ""
+                    if kind not in ("staff_work", "ca_review", "client_wait") or event not in ("start", "stop"):
+                        return self.send_json({"error": "kind in staff_work|ca_review|client_wait and event in start|stop"}, 422)
+                    c.execute("INSERT INTO timing_events VALUES(?,?,?,?,?,?,datetime('now'))",
+                              (str(uuid.uuid4()), firm, jid, actor, kind, event))
+                    audit(c, firm, jid, actor, "timing_event", f"{kind}:{event}")
+                    c.commit()
+                    return self.send_json({"recorded": True, "kind": kind, "event": event})
 
                 if action == "ai":
                     # bounded AI endpoint: explain only - cannot resolve/approve/file (no such tools exist)
@@ -1869,22 +2147,42 @@ class Handler(BaseHTTPRequestHandler):
         message honestly stays queued (not marked sent/delivered)."""
         firm, actor = user["firm_id"], f"{user['name']} <{user['email']}>"
         limit = min(int(data.get("limit") or 10), 50)
+        # stale claim recovery (>10 min in processing -> back to queued)
+        c.execute("UPDATE communications SET status='queued', claim_token='' WHERE firm_id=? AND status='processing'"
+                  " AND claimed_at < datetime('now','-10 minutes')", (firm,))
+        c.commit()
+        # atomic claim: select+mark processing under BEGIN IMMEDIATE so concurrent
+        # workers can never dispatch the same communication twice (R4 s.7)
+        claim_token = uuid.uuid4().hex
+        c.execute("BEGIN IMMEDIATE")
+        cand_ids = [r["id"] for r in c.execute(
+            "SELECT cm.id FROM communications cm JOIN jobs j ON j.id=cm.job_id"
+            " WHERE cm.firm_id=? AND cm.status IN ('queued','failed') ORDER BY cm.created_at LIMIT ?", (firm, limit))]
+        for _cid in cand_ids:
+            c.execute("UPDATE communications SET status='processing', claim_token=?, claimed_at=datetime('now') WHERE id=? AND status IN ('queued','failed')",
+                      (claim_token, _cid))
+        c.commit()
         rows = [dict(r) for r in c.execute(
             "SELECT cm.*, j.client_id FROM communications cm JOIN jobs j ON j.id=cm.job_id"
-            " WHERE cm.firm_id=? AND cm.status IN ('queued','failed') ORDER BY cm.created_at LIMIT ?", (firm, limit))]
+            " WHERE cm.firm_id=? AND cm.claim_token=? ORDER BY cm.created_at", (firm, claim_token))]
         delivered = accepted = dead = skipped = 0
         for m in rows:
             if not can_access_client(c, user, m["client_id"]):
+                c.execute("UPDATE communications SET status='queued', claim_token='' WHERE id=?", (m["id"],))
+                c.commit()
                 continue
             url = PROVIDER_URLS.get(m["channel"], "")
             if not url or not PROVIDER_SECRET:
                 skipped += 1
+                c.execute("UPDATE communications SET status='queued', claim_token='', claimed_at='' WHERE id=?", (m["id"],))
+                c.commit()
                 continue
             payload = json.dumps({"comm_id": m["id"], "channel": m["channel"], "to": m["to_addr"],
                                   "subject": m["subject"], "body": m["body"]}).encode()
             sig = hmac.new(PROVIDER_SECRET.encode(), payload, hashlib.sha256).hexdigest()
             req = urllib.request.Request(url, data=payload, method="POST",
-                                         headers={"Content-Type": "application/json", "X-Signature": sig})
+                                         headers={"Content-Type": "application/json", "X-Signature": sig,
+                                                  "Idempotency-Key": m["id"]})  # stable across retries: provider dedupes
             try:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     resp_body = resp.read().decode(errors="ignore")
@@ -1913,6 +2211,9 @@ class Handler(BaseHTTPRequestHandler):
                       str(ex)[:200])
                 if new_status == "dead_letter":
                     dead += 1
+                    # failure-driven escalation: job leaves awaiting_client back to staff attention
+                    try_transition(c, firm, m["job_id"], "exceptions_open", "system:comms", "comm_dead_letter")
+                    audit(c, firm, m["job_id"], "system:comms", "comm_dead_letter_escalated", f"comm={m['id']}")
             c.commit()
         return self.send_json({"processed": len(rows), "delivered": delivered, "provider_accepted": accepted,
                                "dead_lettered": dead, "skipped_no_provider": skipped})
@@ -1989,9 +2290,14 @@ class Handler(BaseHTTPRequestHandler):
         if not job_row:
             return self.send_json({"error": "job not found for firm"}, 404)
         job = dict(job_row)
-        # bind inbound response to the verified client contact on file
+        # bind inbound response to the verified client contact on file:
+        # a missing sender is NEVER replaced by the known contact (R4 s.7)
         from_addr = data.get("from_addr") or ""
-        if from_addr and from_addr not in (job["contact_email"], job["contact_phone"]):
+        if not from_addr:
+            audit(c, firm_id, job_id, "provider-webhook", "webhook_sender_missing", "")
+            c.commit()
+            return self.send_json({"error": "from_addr (verified sender identity) is required", "code": "SENDER_IDENTITY_REQUIRED"}, 422)
+        if from_addr not in (job["contact_email"], job["contact_phone"]):
             audit(c, firm_id, job_id, "provider-webhook", "webhook_contact_mismatch", from_addr)
             c.commit()
             return self.send_json({"error": "sender does not match the verified client contact", "code": "CONTACT_MISMATCH"}, 422)
@@ -2124,6 +2430,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "authentication required"}, 401)
             if not self.require_csrf(sess):
                 return self.send_json({"error": "CSRF token missing/invalid"}, 403)
+            gate = self.authz_gate(user, sess, p.path)  # R4: universal gate incl. DELETE
+            if gate:
+                return self.send_json(gate[1], gate[0])
             if len(parts) == 3 and parts[0] == "api" and parts[1] == "clients":
                 if user["role"] != "ca":
                     return self.send_json({"error": "CA only"}, 403)
@@ -2131,11 +2440,11 @@ class Handler(BaseHTTPRequestHandler):
                 client = c.execute("SELECT * FROM clients WHERE id=? AND firm_id=?", (cid, user["firm_id"])).fetchone()
                 if not client:
                     return self.send_json({"error": "client not found"}, 404)
+                if client["legal_hold"]:
+                    return self.send_json({"error": "client is under legal hold; deletion refused", "code": "LEGAL_HOLD"}, 409)
                 jobs = [r["id"] for r in c.execute("SELECT id FROM jobs WHERE client_id=?", (cid,))]
                 for jid in jobs:
-                    for t in ("invoices", "documents", "exceptions", "communications", "recon_results", "summaries", "recon_runs", "approvals"):
-                        c.execute(f"DELETE FROM {t} WHERE job_id=?", (jid,))
-                    c.execute("DELETE FROM jobs WHERE id=?", (jid,))
+                    _delete_job_data(c, user["firm_id"], jid)
                 c.execute("DELETE FROM user_clients WHERE client_id=?", (cid,))
                 c.execute("DELETE FROM clients WHERE id=?", (cid,))
                 audit(c, user["firm_id"], None, f"{user['name']} <{user['email']}>", "client_deleted", cid)
@@ -2163,11 +2472,15 @@ def _scheduler_loop(interval_seconds=300):
                 migrate(c)
                 ensure_period_jobs(c, current_period())
                 recover_interrupted(c, actor="system:scheduler")
+                retention_sweep(c)
+                for _job in c.execute("SELECT DISTINCT firm_id,job_id FROM exceptions WHERE status='open' AND (ai_explanation='' OR ai_explanation IS NULL) LIMIT 20"):
+                    enrich_exceptions(c, _job["firm_id"], _job["job_id"], actor="system:scheduler")
+                c.commit()
                 last = c.execute("SELECT created_at FROM audit_checkpoints ORDER BY created_at DESC LIMIT 1").fetchone()
                 if not last or last["created_at"] < (utcnow() - timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"):
                     det = verify_chain_detailed(c)
                     created = utcnow().strftime("%Y-%m-%d %H:%M:%S")
-                    cp_hash = sha256_hex(f"{det['upto_id']}|{det['head_hash']}|{det['count']}|{created}")
+                    cp_hash = checkpoint_hash_for(det["upto_id"], det["head_hash"], det["count"])
                     c.execute("INSERT INTO audit_checkpoints VALUES(?,?,?,?,?,?,?,?)",
                               (str(uuid.uuid4()), det["upto_id"], det["head_hash"], det["count"], cp_hash, "system:scheduler", "", created))
                     audit(c, "system", None, "system:scheduler", "audit_checkpoint_created", f"upto={det['upto_id']}")

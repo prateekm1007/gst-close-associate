@@ -17,7 +17,7 @@ def row(inv, gstin, name, taxable, cgst="0", sgst="0", igst="0", cess="0", total
     # R3: explicit non-applicability by default; rows with an IMS status/category
     # carry it explicitly, so missing values are never silently assumed.
     r = {"invoice_no": inv, "supplier_gstin": gstin, "supplier_name": name, "taxable": taxable,
-         "cgst": cgst, "sgst": sgst, "igst": igst, "cess": cess, "gst_rate": "18",
+         "cgst": cgst, "sgst": sgst, "igst": igst, "cess": cess, "gst_rate": "18", "place_of_supply": "27",
          "ims_applicable": "N", "itc_category_applicable": "N"}
     r["total"] = total if total is not None else str(float(taxable) + float(cgst) + float(sgst) + float(igst) + float(cess))
     r.update(kw)
@@ -78,7 +78,8 @@ class TestGolden(unittest.TestCase):
         self.assertEqual(s["portal_reported_itc"], EXPECTED_PORTAL)
         self.assertEqual(s["itc_eligible_recommended"], EXPECTED_ELIGIBLE)   # layer 4
         self.assertIsNone(s["ca_approved_itc"])                              # layer 5: engine never approves
-        self.assertEqual(s["itc_at_risk"], "29400.00")                       # 79059.94-29859.94-18000-1800
+        # R4: unsupported import/ISD amounts stay IN at-risk (only evidence-verified amounts leave it)
+        self.assertEqual(s["itc_at_risk"], "49200.00")                       # 79059.94-29859.94-0(verified)-0
 
     def test_buckets(self):
         b = self.s["potential_eligibility"]
@@ -104,8 +105,9 @@ class TestGolden(unittest.TestCase):
         self.assertEqual(by_inv["INV-A2"], ["IMS_PENDING"])
         self.assertEqual(by_inv["INV-A3"], ["ITC_UNAVAILABLE"])
         self.assertEqual(by_inv["PX-1"], ["DUPLICATE_CROSS_PERIOD"])
-        self.assertEqual(by_inv["INV-IMP"], ["IMPORT_ITC"])
-        self.assertEqual(by_inv["ISD-1"], ["ISD_ITC"])
+        # R4: references alone are unverified - statuses reflect that until evidence docs are verified
+        self.assertEqual(by_inv["INV-IMP"], ["IMPORT_UNVERIFIED"])
+        self.assertEqual(by_inv["ISD-1"], ["ISD_UNVERIFIED"])
         self.assertEqual(self.s["matched"], 3)  # INV-A1, amended INV-A9, INV-R1
 
     def test_exception_taxonomy(self):

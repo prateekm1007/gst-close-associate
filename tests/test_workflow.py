@@ -133,10 +133,8 @@ class TestWorkflow(unittest.TestCase):
         c.close()
 
     def test_h_export_csv_correct_and_formula_injection_neutralised(self):
-        csv_text = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-                    "F-1,2026-11-01,27AAKCS1234A1ZS,\"=2+5+cmd\",11800.00,900.00,900.00,0.00,13600.00,18\n")
-        # fix arithmetic: taxable 10000 + 900 + 900 = 11800
-        csv_text = csv_text.replace("11800.00,900.00,900.00,0.00,13600.00", "10000.00,900.00,900.00,0.00,11800.00")
+        csv_text = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply\n"
+                    "F-1,2026-11-01,27AAKCS1234A1ZS,\"=2+5+cmd\",10000.00,900.00,900.00,0.00,11800.00,18,29\n")
         code, _ = self.staff.call("POST", f"/api/jobs/{VERDE_JOB}/upload",
                                   {"kind": "books", "filename": "verde_books.csv", "content_text": csv_text})
         self.assertEqual(code, 200)

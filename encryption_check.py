@@ -15,6 +15,7 @@ import argparse, json, os, sys
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--db-path", default=None, help="actual configured SQLite DB path (GST_DB_PATH) to verify, incl. WAL/SHM siblings")
     ap.add_argument("--backup-dir", default=None)
     ap.add_argument("--key-file", default=None)
     ap.add_argument("--encrypted-root", default=os.environ.get("GST_ENCRYPTED_ROOT", ""))
@@ -46,6 +47,13 @@ def main():
                 failures.append("key file must contain exactly 32 raw bytes")
         except Exception as e:
             failures.append(f"key file unreadable: {e}")
+    if args.db_path:
+        # R4: verify the ACTUAL configured DB path (and its WAL/SHM siblings),
+        # not just a nominal data directory.
+        if root and not under(args.db_path, root):
+            failures.append(f"configured DB path {args.db_path} is NOT under encrypted root {root}")
+        if args.key_file and under(args.key_file, os.path.dirname(os.path.abspath(args.db_path))):
+            failures.append("KEY FILE IS BESIDE THE DATABASE - keys must never live beside the data")
     if args.backup_dir and os.path.isdir(args.backup_dir):
         for name in os.listdir(args.backup_dir):
             if name.endswith(".db") and not name.endswith(".db.enc"):

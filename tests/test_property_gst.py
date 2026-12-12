@@ -13,7 +13,7 @@ def row(inv, taxable, tax, **kw):
     # explicit category applicability (R3 unknown-semantics): fixtures state it, never assumed
     r = {"invoice_no": inv, "supplier_gstin": MH, "supplier_name": "Prop Supplier",
          "taxable": str(taxable), "cgst": str(Decimal(tax) / 2), "sgst": str(Decimal(tax) / 2),
-         "igst": "0", "cess": "0", "gst_rate": "18", "itc_category_applicable": "N",
+         "igst": "0", "cess": "0", "gst_rate": "18", "itc_category_applicable": "N", "place_of_supply": "27",
          "total": str(Decimal(taxable) + Decimal(tax))}
     r.update(kw)
     return r

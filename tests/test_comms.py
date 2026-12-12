@@ -79,6 +79,7 @@ class TestComms(unittest.TestCase):
 
     def test_c_webhook_valid_reply_awaiting_verification_and_duplicate(self):
         payload = {"firm_id": "firm-sharma", "job_id": ACME, "event_id": "evt-w1", "provider": "whatsapp",
+                   "from_addr": "accounts@acmeretail.example",
                    "note": "Supplier confirmed; invoice attached", "evidence_ref": "evidence://inv.pdf",
                    "attachments": [{"filename": "invoice.pdf", "content_type": "application/pdf",
                                     "size_bytes": 12000, "sha256": "abc123"}]}

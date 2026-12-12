@@ -7,7 +7,8 @@ import gst_engine as e
 MH = "27AAKCS1234A1ZS"
 def row(inv, taxable="10000", cgst="900", sgst="900", igst="0", total="11800", **kw):
     r = {"invoice_no": inv, "supplier_gstin": MH, "supplier_name": "S", "taxable": taxable,
-         "cgst": cgst, "sgst": sgst, "igst": igst, "cess": "0", "gst_rate": "18", "total": total}
+         "cgst": cgst, "sgst": sgst, "igst": igst, "cess": "0", "gst_rate": "18", "total": total,
+         "place_of_supply": "27"}
     r.update(kw)
     return r
 
@@ -62,12 +63,45 @@ class TestEngineR3(unittest.TestCase):
         self.assertIn("IMPORT_EVIDENCE_MISSING", {x["type"] for x in excs2})
 
     def test_blocked_credit_excluded_even_when_matched(self):
-        b = row("B-1", blocked_credit_flag="Y")
+        b = row("B-1", blocked_credit_flag="Y")  # user flag only -> UNCLASSIFIED (no legal determination implied)
         p = row("B-1", ims_applicable="N", itc_category_applicable="N")
         _, excs, s = e.reconcile([b], [p], "27")
-        self.assertIn("BLOCKED_CREDIT_175", {x["type"] for x in excs})
+        self.assertIn("BLOCKED_CREDIT_UNCLASSIFIED", {x["type"] for x in excs})
         self.assertEqual(s["itc_eligible_recommended"], "0.00")
         self.assertEqual(s["potential_eligibility"]["blocked_credits"], "1800.00")
+        b2 = row("B-1", blocked_credit_flag="Y", blocked_category="17(5)(b) motor vehicles",
+                 blocked_source="ca-classification", blocked_rule_version="GST-RULES-2026.1", blocked_reviewer="ca@firm.in")
+        _, excs2, _ = e.reconcile([b2], [p], "27")
+        self.assertIn("BLOCKED_CREDIT_175", {x["type"] for x in excs2})
+
+    def test_pos_unknown_and_head_logic(self):
+        # missing POS -> POS_UNKNOWN, never claim-ready
+        b = row("POS-X"); del b["place_of_supply"]
+        p = row("POS-X", ims_applicable="N", itc_category_applicable="N")
+        _, excs, s = e.reconcile([b], [p], "27")
+        self.assertIn("POS_UNKNOWN", {x["type"] for x in excs})
+        self.assertEqual(s["itc_eligible_recommended"], "0.00")
+        # inter-state: supplier MH(27), POS 29 -> IGST correct, CGST wrong
+        ok = row("POS-Y", cgst="0", sgst="0", igst="1800", place_of_supply="29")
+        _, excs2, s2 = e.reconcile([ok], [dict(ok, ims_applicable="N", itc_category_applicable="N")], "27")
+        self.assertNotIn("TAX_HEAD_MISMATCH", {x["type"] for x in excs2})
+        self.assertEqual(s2["itc_eligible_recommended"], "1800.00")
+        bad = row("POS-Z", place_of_supply="29")  # CGST booked on inter-state
+        _, excs3, _ = e.reconcile([bad], [dict(bad, ims_applicable="N", itc_category_applicable="N")], "27")
+        self.assertIn("TAX_HEAD_MISMATCH", {x["type"] for x in excs3})
+
+    def test_rcm_requires_clean_match(self):
+        # paid + reference but amount mismatch with portal -> NOT eligible
+        b = row("RCM-Y", rcm_flag="Y", rcm_tax_paid="Y", rcm_payment_ref="CH-1")
+        p = row("RCM-Y", taxable="9000", cgst="810", sgst="810", total="10620", ims_applicable="N", itc_category_applicable="N")
+        _, excs, s = e.reconcile([b], [p], "27")
+        self.assertEqual(s["itc_eligible_recommended"], "0.00")
+        self.assertIn("RCM_ITC_CONDITIONAL", {x["type"] for x in excs})
+        # clean RCM -> eligible
+        b2 = row("RCM-Z", rcm_flag="Y", rcm_tax_paid="Y", rcm_payment_ref="CH-2")
+        p2 = row("RCM-Z", ims_applicable="N", itc_category_applicable="N")
+        _, _, s2 = e.reconcile([b2], [p2], "27")
+        self.assertEqual(s2["itc_eligible_recommended"], "1800.00")
 
 if __name__ == "__main__":
     unittest.main()

@@ -105,27 +105,29 @@ def normalize_invoice_no(no):
     return re.sub(r"[^A-Z0-9]", "", (no or "").upper())
 
 
-def head_mismatch(row, buyer_state):
-    """Expected tax head from place-of-supply (fallback: supplier state) vs recipient state."""
+def head_mismatch(row, buyer_state=""):
+    """Expected tax head from SUPPLIER STATE vs PLACE OF SUPPLY (R4 s.2.2).
+    The supplier GSTIN state is never used as a POS proxy: when POS is not
+    explicitly stated, validate_row raises POS_UNKNOWN instead."""
     if truthy(row.get("import_flag")):
         return None  # imports are IGST via bill of entry, not POS-head logic
     pos = (row.get("place_of_supply") or "").strip()[:2]
+    if not pos.isdigit():
+        return None  # POS_UNKNOWN raised by validate_row
     supplier_state = (row.get("supplier_gstin") or "")[:2]
-    effective_pos = pos if pos.isdigit() else supplier_state
-    if not effective_pos.isdigit() or not buyer_state:
+    if not supplier_state.isdigit():
         return None
     cgst, sgst, igst = D(row.get("cgst")), D(row.get("sgst")), D(row.get("igst"))
-    if effective_pos == buyer_state:  # intra-state w.r.t. place of supply
+    if supplier_state == pos:  # intra-state supply
         if igst != 0 and cgst == 0 and sgst == 0:
-            return (f"Place of supply is intra-state ({effective_pos}) but tax booked as IGST "
+            return (f"Intra-state supply (supplier/POS {pos}) booked with IGST "
                     f"instead of CGST+SGST")
+        if abs(q(cgst) - q(sgst)) > TOLERANCE and (cgst > 0 or sgst > 0):
+            return "CGST and SGST amounts differ on an intra-state supply (per-head mismatch)"
     else:
         if igst == 0 and (cgst > 0 or sgst > 0):
-            return (f"Place of supply is inter-state (POS {effective_pos}, recipient {buyer_state}) "
-                    f"but tax booked as CGST+SGST instead of IGST")
-    # per-head symmetry: intra-state CGST must equal SGST (within tolerance)
-    if effective_pos == buyer_state and abs(q(cgst) - q(sgst)) > TOLERANCE and (cgst > 0 or sgst > 0):
-        return "CGST and SGST amounts differ on an intra-state supply (per-head mismatch)"
+            return (f"Inter-state supply (supplier {supplier_state}, POS {pos}) "
+                    f"booked as CGST+SGST instead of IGST")
     return None
 
 
@@ -147,6 +149,10 @@ def validate_row(row, buyer_state="", recipient_gstin=""):
     if row.get("total") not in (None, "") and abs(q(expected_total) - q(abs(D(row.get("total"))))) > TOLERANCE:
         errors.append(("ARITHMETIC_MISMATCH",
                        f"|Taxable|+|tax incl cess| (Rs {q(expected_total)}) != |invoice total| (Rs {q(abs(D(row.get('total'))))})"))
+    if not truthy(row.get("import_flag")) and not (row.get("place_of_supply") or "").strip()[:2].isdigit():
+        errors.append(("POS_UNKNOWN",
+                       "Place of supply is not stated on the document; tax-head treatment cannot be determined. "
+                       "Supporting POS information is required before ITC can be treated as claim-ready."))
     hm = head_mismatch(row, buyer_state)
     if hm:
         errors.append(("TAX_HEAD_MISMATCH", hm))
@@ -208,6 +214,37 @@ def itc_category(row):
 QRMP_3B_CATEGORY_X = {"22", "23", "24", "27", "29", "30", "32", "33", "36", "37",  # CG MP GJ MH KA GA KL TN TS AP
                       "25", "26", "34", "35", "31"}  # Daman&Diu, Dadra&DNH, Puducherry, A&N, Lakshadweep
 
+# Effective-dated statutory extensions (R4 s.3): each entry may override due days
+# for a period range and optional state. Empty by default - add entries only from
+# verified portal notifications, with effective dates. Structure:
+# {"effective_from": "2026-10", "effective_to": "2026-12", "state_code": "27"|"*",
+#  "gstr3b_day": 25, "gstr1_day": 15, "description": "Notification xx/2026 ..."}
+CALENDAR_EXTENSIONS = []
+
+
+def gstr2bq_available_date(quarter_end_period):
+    """GSTR-2BQ for the quarter is generated on the 14th of the month following
+    quarter-end (portal guidance). QRMP taxpayers have no monthly GSTR-2B in M1/M2."""
+    y, m = map(int, quarter_end_period.split("-"))
+    return date(y + (m == 12), (m % 12) + 1, 14).isoformat()
+
+
+def quarterly_obligations(period, is_qrmp=False, state_code=""):
+    """Distinct QRMP obligations per month of the quarter (R4 s.3)."""
+    y, m = map(int, period.split("-"))
+    sched = filing_schedule(period, is_qrmp, state_code)
+    if not is_qrmp:
+        return [{"kind": "monthly_return", "period": period, "gstr1_due": sched["gstr1_due"],
+                 "gstr3b_due": sched["gstr3b_due"]}]
+    month_in_quarter = (m - 1) % 3 + 1
+    if month_in_quarter in (1, 2):
+        return [{"kind": "pmt06_payment", "period": period, "due": sched["pmt06_due"]},
+                {"kind": "iff_optional_upload", "period": period, "due": sched["invoice_upload_due"]}]
+    return [{"kind": "quarterly_return_preparation", "period": period,
+             "gstr1_due": sched["gstr1_due"], "gstr3b_due": sched["gstr3b_due"]},
+            {"kind": "gstr2bq_ingestion", "period": period,
+             "available_on": gstr2bq_available_date(sched["quarter_end_period"])}]
+
 
 def aggregate_line_rows(rows):
     """Invoice-level rows pass through. Line-level rows (source_level=line) are
@@ -262,6 +299,12 @@ def filing_schedule(period, is_qrmp=False, state_code=""):
         day3b, category = 24, "Y"
     else:
         day3b, category = 24, "unknown_default_Y"
+    # effective-dated statutory extensions override the default day within their window
+    for ext in CALENDAR_EXTENSIONS:
+        if ext.get("effective_from", "") <= period <= ext.get("effective_to", "9999-12"):
+            if ext.get("state_code", "*") in ("*", sc):
+                if ext.get("gstr3b_day"):
+                    day3b = int(ext["gstr3b_day"])
     return {"period": period, "filing_type": "qrmp_quarterly", "state_code": sc,
             "state_category": category,
             "quarter_end_period": f"{y:04d}-{q_end_month:02d}",
@@ -273,14 +316,19 @@ def filing_schedule(period, is_qrmp=False, state_code=""):
 
 
 def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLERANCE,
-              prior_period_keys=None, prior_book_keys=None, prior_claimed_keys=None):
+              prior_period_keys=None, prior_book_keys=None, prior_claimed_keys=None,
+              prior_portal_keys=None, verified_evidence_keys=None):
     """Returns (results, exceptions, summary). Pure & deterministic, order-independent.
-    prior_claimed_keys: match_key()s whose ITC was already claimed in an earlier
-    period (hard duplicate). prior_book_keys: keys present in earlier-period books
-    but not claimed (warning). prior_period_keys (legacy) maps to claimed."""
+    prior_claimed_keys: match_key()s whose ITC was already claimed+approved/filed in
+    an earlier period (hard duplicate). prior_book_keys: earlier-period book entries
+    not claimed (warning). prior_portal_keys: earlier GSTR-2B appearances alone NEVER
+    block (a portal appearance is not a claim). verified_evidence_keys: match_keys
+    with server-verified evidence documents bound (import/ISD verified amounts)."""
     tol = D(tolerance)
     prior_claimed_keys = set(prior_claimed_keys or set()) | set(prior_period_keys or set())
     prior_book_keys = set(prior_book_keys or set())
+    prior_portal_keys = set(prior_portal_keys or set())  # informational only - never a blocker
+    verified_evidence_keys = set(verified_evidence_keys or set())
     books = aggregate_line_rows(list(books))
     portal = aggregate_line_rows(list(portal))
     portal_by_key = {}
@@ -316,7 +364,8 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                "category_unknown": Decimal("0"), "rcm_conditional": Decimal("0"), "itc_unavailable": Decimal("0"),
                "itc_rejected": Decimal("0"), "ims_rejected": Decimal("0"), "reversals": Decimal("0"),
                "invalid": Decimal("0"), "duplicate": Decimal("0"), "import_itc": Decimal("0"),
-               "isd_itc": Decimal("0"), "blocked_credits": Decimal("0"), "per_head_mismatch": Decimal("0")}
+               "isd_itc": Decimal("0"), "import_verified": Decimal("0"), "isd_verified": Decimal("0"),
+               "blocked_credits": Decimal("0"), "per_head_mismatch": Decimal("0")}
 
     # --- R3: validate the PORTAL dataset independently (never trust it blindly) ---
     invalid_portal_keys = set()
@@ -467,6 +516,16 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                     f"books:{b.get('invoice_no')} boe={b.get('boe_no','MISSING')} igst_ref=MISSING")
                 if status == "IMPORT_ITC":
                     status = "IMPORT_EVIDENCE_MISSING"
+            elif key not in verified_evidence_keys:
+                # R4: typed references are reported amounts, not verified evidence.
+                exc("IMPORT_EVIDENCE_UNVERIFIED", "high", b,
+                    f"Import {b.get('invoice_no')}: BoE/IGST references are reported but no verified supporting document is bound; amount stays in ITC at risk.",
+                    "Upload BoE + challan documents and get them verified before claim.", "ca", True,
+                    f"books:{b.get('invoice_no')} boe={b.get('boe_no')} verified_evidence:absent")
+                if status == "IMPORT_ITC":
+                    status = "IMPORT_UNVERIFIED"
+            else:
+                buckets["import_verified"] += s_tax
             exc("IMPORT_ITC_CHANNEL", "info", b,
                 f"Import invoice {b.get('invoice_no')}: IGST via bill of entry (tax Rs {s_tax}), claimed outside GSTR-2B matching.",
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
@@ -486,6 +545,15 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                     f"books:{b.get('invoice_no')} isd_ref=MISSING")
                 if status == "ISD_ITC":
                     status = "ISD_EVIDENCE_MISSING"
+            elif key not in verified_evidence_keys:
+                exc("ISD_EVIDENCE_UNVERIFIED", "high", b,
+                    f"ISD invoice {b.get('invoice_no')}: reference reported but no verified supporting document is bound; amount stays in ITC at risk.",
+                    "Upload ISD distribution document for verification before claim.", "ca", True,
+                    f"books:{b.get('invoice_no')} isd_ref={b.get('isd_document_ref')} verified_evidence:absent")
+                if status == "ISD_ITC":
+                    status = "ISD_UNVERIFIED"
+            else:
+                buckets["isd_verified"] += s_tax
             buckets["isd_itc"] += s_tax
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
@@ -530,10 +598,17 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             if truthy(b.get("blocked_credit_flag")):
                 status = "BLOCKED_CREDIT_175"; gate_applied = True
                 buckets["blocked_credits"] += abs(s_tax)
-                exc("BLOCKED_CREDIT_175", "high", b,
-                    f"Invoice {b.get('invoice_no')} is flagged under a statutory blocked-credit restriction (e.g. Section 17(5)); excluded from eligible ITC.",
-                    "CA to confirm blocked-credit treatment with evidence.", "ca", True,
-                    f"books:{b.get('invoice_no')} blocked_credit_flag=Y portal_cat={cat} ims={ims}")
+                _classified = all((b.get(f) or "").strip() for f in ("blocked_category", "blocked_source", "blocked_rule_version", "blocked_reviewer"))
+                if _classified:
+                    exc("BLOCKED_CREDIT_175", "high", b,
+                        f"Invoice {b.get('invoice_no')} classified as blocked credit [{b.get('blocked_category')}] by {b.get('blocked_reviewer')} per {b.get('blocked_rule_version')} (source: {b.get('blocked_source')}); excluded from eligible ITC.",
+                        "CA to confirm blocked-credit treatment with evidence.", "ca", True,
+                        f"books:{b.get('invoice_no')} category={b.get('blocked_category')} rule={b.get('blocked_rule_version')}")
+                else:
+                    exc("BLOCKED_CREDIT_UNCLASSIFIED", "high", b,
+                        f"Invoice {b.get('invoice_no')} carries a user-supplied blocked-credit flag without a complete legal classification (category/source/rule-version/reviewer). The application has NOT independently determined a Section 17(5) restriction; excluded conservatively pending CA classification.",
+                        "CA to record the applicable legal category, source evidence and rule version.", "ca", True,
+                        f"books:{b.get('invoice_no')} blocked_credit_flag=Y classification:incomplete")
             elif (abs(total_b - total_p) <= tol and abs(abs(s_tax) - abs(p_tax)) <= tol
                   and any(abs(abs(D(b.get(h))) - abs(D(p.get(h)))) > tol for h in ("cgst", "sgst", "igst", "cess"))):
                 # equal aggregates, different head treatment (R3 s.7: never net heads away)
@@ -599,15 +674,21 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                     f"gstr2b:{p.get('invoice_no')} ims={ims}")
 
             if truthy(b.get("rcm_flag")) and not gate_applied:
-                if truthy(b.get("rcm_tax_paid")) and (b.get("rcm_payment_ref") or "").strip():
+                # R4: payment flag+reference alone never makes RCM eligible - the invoice
+                # must also be matched and free of material mismatches/invalidity.
+                _rcm_clean = status.startswith("MATCHED") and key not in invalid_portal_keys and key not in dup_portal_keys
+                if _rcm_clean and truthy(b.get("rcm_tax_paid")) and (b.get("rcm_payment_ref") or "").strip():
                     buckets["eligible"] += s_tax
                 else:
-                    status = "RCM_CONDITIONAL"; gate_applied = True
+                    _was_matched = status.startswith("MATCHED")
+                    if _was_matched:
+                        status = "RCM_CONDITIONAL"
+                    gate_applied = True
                     buckets["rcm_conditional"] += abs(s_tax)
                     exc("RCM_ITC_CONDITIONAL", "high", b,
-                        f"Reverse-charge invoice {b.get('invoice_no')} matched in 2B but RCM tax payment not evidenced (tax Rs {s_tax}); ITC conditional.",
-                        "Evidence RCM tax payment in cash ledger before claiming.", "client", True,
-                        f"books:{b.get('invoice_no')} rcm_tax_paid=N")
+                        f"Reverse-charge invoice {b.get('invoice_no')} does not meet all RCM conditions (matched status={status}, payment_ref={'present' if (b.get('rcm_payment_ref') or '').strip() else 'ABSENT'}); ITC conditional, not eligible.",
+                        "Match the invoice, clear mismatches, and evidence RCM tax payment before claiming.", "client", True,
+                        f"books:{b.get('invoice_no')} rcm_tax_paid={b.get('rcm_tax_paid','')} status={status}")
             elif not gate_applied and status.startswith("MATCHED"):
                 buckets["eligible"] += s_tax
 
@@ -647,7 +728,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         # layer 4: rule-based potential eligibility (layer 5, ca_approved_itc, is set by server on approval)
         "itc_eligible_recommended": str(q(eligible)),
         "potential_eligibility": {k: str(q(v)) for k, v in buckets.items()},
-        "itc_at_risk": str(q(book_reported - eligible - buckets["import_itc"] - buckets["isd_itc"])),
+        "itc_at_risk": str(q(book_reported - eligible - buckets["import_verified"] - buckets["isd_verified"])),
         "ca_approved_itc": None,
         "rule_set_version": RULE_SET_VERSION, "rule_set_effective": RULE_SET_EFFECTIVE,
         "eligibility_basis": "preliminary_rule_based_potential_NOT_legal_entitlement",

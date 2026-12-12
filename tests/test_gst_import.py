@@ -48,30 +48,35 @@ class TestGSTImport(unittest.TestCase):
 
     def test_portal_json_nested_sections_flattened_with_provenance(self):
         payload = {
-            "generationDate": "2026-12-05", "retPeriod": "112026",
+            "generationDate": "2026-12-05", "retPeriod": "122026",
             "data": {"docdata": [
                 {"invoiceNo": "J-1", "invoiceDate": "2026-11-03", "supplierGstin": "27AAKCS1234A1ZS",
                  "supplierName": "MH Supplier", "taxableValue": 10000, "cgstAmt": 900, "sgstAmt": 900,
-                 "igstAmt": 0, "totalInvoiceValue": 11800, "imsStatus": "accepted", "itcCategory": "available",
+                 "igstAmt": 0, "totalInvoiceValue": 11800, "placeOfSupply": "29",
+                 "imsStatus": "accepted", "itcCategory": "available",
                  "imsApplicable": "Y", "itcCategoryApplicable": "Y"},
             ]},
         }
-        # books first (Verde is Karnataka state 29 -> MH supplier is inter-state? buyer state for Verde = 29,
-        # supplier MH -> IGST expected; use CGST books would mismatch head. Use IGST books instead.)
-        books = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate\n"
-                 "J-1,2026-11-03,27AAKCS1234A1ZS,MH Supplier,10000.00,0.00,0.00,1800.00,11800.00,18\n")
-        # portal JSON above has cgst/sgst split -> per-head mismatch expected vs books IGST; adjust expectation:
-        code, data = self.ca.call("POST", f"/api/jobs/{VERDE}/upload",
+        # Verde is QRMP: portal data belongs on the quarter-end (Dec/M3) job as GSTR-2BQ-era ingestion,
+        # not the Nov (M2) job - R4 QRMP guard. Create the Dec job and ingest both there.
+        code, data = self.ca.call("POST", "/api/jobs", {"client_id": "cl-verde", "period": "2026-12"})
+        self.assertEqual(code, 201, data)
+        dec_job = data["job_id"]
+        # supplier MH(27) -> Verde(KA 29) destination POS 29 = inter-state IGST in books;
+        # portal JSON carries CGST/SGST split -> per-head mismatch is the expected finding.
+        books = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply\n"
+                 "J-1,2026-11-03,27AAKCS1234A1ZS,MH Supplier,10000.00,0.00,0.00,1800.00,11800.00,18,29\n")
+        code, data = self.ca.call("POST", f"/api/jobs/{dec_job}/upload",
                                   {"kind": "books", "filename": "books.csv", "content_text": books})
         self.assertEqual(code, 200, data)
-        code, data = self.ca.call("POST", f"/api/jobs/{VERDE}/upload",
+        code, data = self.ca.call("POST", f"/api/jobs/{dec_job}/upload",
                                   {"kind": "gstr2b_json", "format": "json", "filename": "gstr2b.json",
                                    "content_text": json.dumps(payload)})
         self.assertEqual(code, 200, data)
         self.assertEqual(data["rows"], 1)
-        _, d = self.ca.call("GET", f"/api/jobs/{VERDE}")
+        _, d = self.ca.call("GET", f"/api/jobs/{dec_job}")
         doc = [x for x in d["documents"] if x["kind"] == "gstr2b"][0]
-        self.assertIn("112026", doc["extracted"])  # period provenance retained
+        self.assertIn("122026", doc["extracted"])  # period provenance retained
 
     def test_excel_upload_ingests_rows(self):
         headers = ["Invoice No", "Date", "Supplier GSTIN", "Supplier Name", "Taxable", "CGST", "SGST", "IGST", "Total", "GST Rate"]

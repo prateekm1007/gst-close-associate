@@ -1,8 +1,8 @@
-invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,ims_status,itc_category,ims_applicable,itc_category_applicable
-SI-001,2026-11-04,27AAKCS1234A1ZS,Shree Traders,100000.00,9000.00,9000.00,0.00,118000.00,18,accepted,available,Y,Y
-DL-102,2026-11-06,07AAECM5678B2ZF,Metro Distributors Delhi,50000.00,0.00,0.00,9000.00,59000.00,18,accepted,available,Y,Y
-KB-77,2026-11-09,29AAKCB9012C3ZR,Karnataka Bio Supplies,80000.00,0.00,0.00,14400.00,94400.00,18,no_action,available,Y,Y
-GJ-55,2026-11-12,24AAQCS3456D1ZA,Gujarat Chemicals,55000.00,0.00,0.00,9900.00,64900.00,18,accepted,available,Y,Y
-TN-19,2026-11-15,33AABCT7890E1Z9,Tamil Nadu Texproc,40000.00,0.00,0.00,3600.00,43600.00,18,accepted,available,Y,Y
-DL-103,2026-11-22,07AAECM5678B2ZF,Metro Distributors Delhi,50000.00,0.00,0.00,9000.00,59000.00,18,accepted,available,Y,Y
-TN-88,2026-11-25,33AABCT7890E1Z9,Tamil Nadu Texproc,25000.00,0.00,0.00,4500.00,29500.00,18,accepted,available,Y,Y
+invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,ims_status,itc_category,ims_applicable,itc_category_applicable,place_of_supply
+SI-001,2026-11-04,27AAKCS1234A1ZS,Shree Traders,100000.00,9000.00,9000.00,0.00,118000.00,18,accepted,available,Y,Y,27
+DL-102,2026-11-06,07AAECM5678B2ZF,Metro Distributors Delhi,50000.00,0.00,0.00,9000.00,59000.00,18,accepted,available,Y,Y,27
+KB-77,2026-11-09,29AAKCB9012C3ZR,Karnataka Bio Supplies,80000.00,0.00,0.00,14400.00,94400.00,18,no_action,available,Y,Y,27
+GJ-55,2026-11-12,24AAQCS3456D1ZA,Gujarat Chemicals,55000.00,0.00,0.00,9900.00,64900.00,18,accepted,available,Y,Y,27
+TN-19,2026-11-15,33AABCT7890E1Z9,Tamil Nadu Texproc,40000.00,0.00,0.00,3600.00,43600.00,18,accepted,available,Y,Y,27
+DL-103,2026-11-22,07AAECM5678B2ZF,Metro Distributors Delhi,50000.00,0.00,0.00,9000.00,59000.00,18,accepted,available,Y,Y,27
+TN-88,2026-11-25,33AABCT7890E1Z9,Tamil Nadu Texproc,25000.00,0.00,0.00,4500.00,29500.00,18,accepted,available,Y,Y,27
