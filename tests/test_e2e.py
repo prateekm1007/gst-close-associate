@@ -48,7 +48,7 @@ class TestE2EQRMP(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         server.WEBHOOK_SECRET = ""
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_qrmp_quarter_lifecycle(self):
         m3 = _last_quarter_m3(server.current_period())

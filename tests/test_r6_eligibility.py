@@ -29,10 +29,9 @@ class TestCollisionEngine(unittest.TestCase):
             for r in res:
                 if r["source"] == "books":
                     self.assertIn("INVOICE_NORM_COLLISION", r["blockers"])
-        # after CA resolves the collision blocker, first matched row is claim-ready again
-        key = ge.match_key(_row("SI-1"))
+        # after CA resolves the collision for the EXACT raw invoice SI-1, only that row is claim-ready
         res, _, s = ge.reconcile([_row("SI-1"), _row("SI1")], portal, "27",
-                                 resolved_blockers={("INVOICE_NORM_COLLISION", key)})
+                                 resolved_blockers={("INVOICE_NORM_COLLISION", MH, "SI-1", "INV")})
         ready = [r for r in res if r["source"] == "books" and r["eligibility"]["claim_ready_amount"] == "1800.00"]
         self.assertEqual(len(ready), 1)
         self.assertEqual(s["claim_ready_amount"], "1800.00")
@@ -54,7 +53,7 @@ class TestRCMVerifiedEvidenceAPI(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_rcm_requires_verified_payment_document(self):
         books = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,rcm_flag,rcm_tax_paid,rcm_payment_ref\n"
@@ -76,6 +75,9 @@ class TestRCMVerifiedEvidenceAPI(unittest.TestCase):
         code, up = self.staff.call("POST", f"/api/jobs/{job_verde}/evidence/upload",
                                    {"filename": "challan.pdf", "content_type": "application/pdf",
                                     "content_base64": base64.b64encode(b"%PDF-challan").decode(),
+                                    "purpose": "RCM_TAX_PAYMENT", "tax_period": "2026-12",
+                                    "payment_date": "2026-12-10", "challan_ref": "CH-9", "amount": 1800,
+                                    "tax_split": {"cgst": 900, "sgst": 900, "igst": 0, "cess": 0},
                                     "supplier_gstin": "29AAKCB9012C3ZR", "invoice_no": "RCM-9", "doc_type": "INV"})
         self.assertEqual(code, 201, up)
         # same-user verify rejected
@@ -104,7 +106,8 @@ class TestRCMVerifiedEvidenceAPI(unittest.TestCase):
         full = os.path.join(server.DATA_DIR, path)
         self.assertTrue(os.path.exists(full))
         import hashlib
-        self.assertEqual(hashlib.sha256(open(full, "rb").read()).hexdigest(), doc["content_hash"])
+        with open(full, "rb") as _f:
+            self.assertEqual(hashlib.sha256(_f.read()).hexdigest(), doc["content_hash"])
 
 
 if __name__ == "__main__":

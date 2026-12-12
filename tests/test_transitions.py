@@ -26,7 +26,7 @@ class TestTransitions(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_approve_before_reconciliation_and_close_before_filing(self):
         code, data = self.ca.call("POST", f"/api/jobs/{VERDE}/approve", {"note": "x"})

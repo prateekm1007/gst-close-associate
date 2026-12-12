@@ -25,7 +25,7 @@ class TestWorkflow(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def _open_exceptions(self, job=JOB):
         _, d = self.ca.call("GET", f"/api/jobs/{job}")

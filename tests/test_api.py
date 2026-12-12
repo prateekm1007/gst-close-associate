@@ -97,7 +97,7 @@ class TestAPI(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_approval_gates(self):
         code, _ = self.staff.call("POST", f"/api/jobs/{JOB}/approve", {})

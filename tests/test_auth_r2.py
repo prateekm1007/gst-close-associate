@@ -34,7 +34,7 @@ class TestAuthR2(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         server.RESET_TOKEN_EXPOSED_FOR_TESTS = False
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_1_mfa_enroll_login_and_replay_rejection(self):
         code, data = self.staff.call("POST", "/api/auth/mfa/enroll", {})

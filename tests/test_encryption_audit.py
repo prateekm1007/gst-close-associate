@@ -35,7 +35,8 @@ class TestEncryptionAndAudit(unittest.TestCase):
         enc_files = [f for f in os.listdir(os.path.join(self.tmp, "backups")) if f.endswith(".db.enc")]
         self.assertEqual(len(enc_files), 1)
         enc_path = os.path.join(self.tmp, "backups", enc_files[0])
-        blob = open(enc_path, "rb").read()
+        with open(enc_path, "rb") as _f:
+            blob = _f.read()
         self.assertNotIn(b"acmeretail", blob)
         self.assertNotIn(b"sharmaca", blob)
         restored = os.path.join(self.tmp, "restored.db")

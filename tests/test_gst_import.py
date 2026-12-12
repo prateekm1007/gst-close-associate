@@ -44,7 +44,7 @@ class TestGSTImport(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_portal_json_nested_sections_flattened_with_provenance(self):
         payload = {

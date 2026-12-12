@@ -122,17 +122,23 @@ def _extract_json(content):
         return json.loads(m.group(0))
 
 
+EXTRACTOR_REGISTRY = {"deterministic-extractor:gst_engine.extract_invoice_text"}
+
+
 def _citation_resolves(citation):
-    """R5 WS6: citations must resolve to a registered official source ID
-    (effective by today) or a verified internal reference. Fabricated,
-    unknown, stale/future or mismatched citations do not resolve."""
+    """R7 WS6: worker-level resolution is EXACT-MATCH only - registered legal
+    source IDs (effective by today) or exact registered extractor identities.
+    Internal evidence/exception refs are NOT resolved here (the worker has no
+    DB access): they fail worker validation and are only ever accepted via the
+    server-side DB resolver in server._validate_ai_citations for template/local
+    outputs. Prefix-only acceptance is removed."""
     from datetime import date as _date
     c = str(citation).strip()
     for src in SOURCE_REGISTRY:
         if c == src["id"]:
             return src.get("effective", "0000-01-01") <= _date.today().isoformat()
-    if c.startswith(("evidence:", "evidence-doc:", "exception:", "deterministic-extractor:")):
-        return len(c.split(":", 1)[1].strip()) >= 3
+    if c in EXTRACTOR_REGISTRY:
+        return True
     return False
 
 

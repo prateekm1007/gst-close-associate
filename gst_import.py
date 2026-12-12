@@ -140,19 +140,42 @@ class JsonPortalAdapter:
 
         unknown_raw = set()
 
+        def _contains_invoice_like(node, budget=[300]):
+            if budget[0] <= 0:
+                return False
+            budget[0] -= 1
+            if isinstance(node, dict):
+                if normalize_row_keys(node).get("invoice_no"):
+                    return True
+                return any(_contains_invoice_like(v, budget) for v in node.values())
+            if isinstance(node, list):
+                return any(_contains_invoice_like(x, budget) for x in node)
+            return False
+
         def walk(node, depth=0):
+            # R7 WS4: recurse through wrapper lists/dicts; only stop at lists positively
+            # identified as invoice rows. Over-depth invoice-like content quarantines -
+            # never silently skipped (partial-import prevention).
             if depth > 5:
+                if _contains_invoice_like(node):
+                    raise QuarantineError("nested document exceeds depth limit with invoice-like content")
                 return
             if isinstance(node, list):
                 dicts = [x for x in node if isinstance(x, dict)]
-                if dicts and any(normalize_row_keys(d).get("invoice_no") for d in dicts[:3]):
-                    for d in dicts:
-                        canon = normalize_row_keys(d)
-                        for rk in d.keys():
+                has_rows = any(normalize_row_keys(d).get("invoice_no") for d in dicts)
+                for item in node:
+                    if isinstance(item, dict) and normalize_row_keys(item).get("invoice_no"):
+                        canon = normalize_row_keys(item)
+                        for rk in item.keys():
                             norm = re.sub(r"[^a-z0-9]", "", str(rk).lower())
-                            if not (KEY_ALIASES.get(norm) or norm in CANONICAL_FIELDS):
+                            if not canon_for(norm):
                                 unknown_raw.add(str(rk))
                         rows.append(canon)
+                    elif has_rows and isinstance(item, dict):
+                        # wrapper dict inside a rows list: recurse for nested invoices
+                        walk(item, depth + 1)
+                    else:
+                        walk(item, depth + 1)
                 return
             if isinstance(node, dict):
                 for v in node.values():
@@ -204,32 +227,37 @@ class ExcelAdapter:
             raise QuarantineError("file is not a valid .xlsx (zip) workbook")
         infos = zf.infolist()
         if len(infos) > self.MAX_ENTRIES:
-            raise QuarantineError("workbook has too many zip entries")
+            zf.close(); raise QuarantineError("workbook has too many zip entries")
         total = 0
         for info in infos:
             if info.file_size > self.MAX_ENTRY_BYTES:
-                raise QuarantineError("zip entry exceeds uncompressed size limit")
+                zf.close(); raise QuarantineError("zip entry exceeds uncompressed size limit")
             total += info.file_size
             if info.compress_size > 0 and info.file_size > 1_000_000 and info.file_size / max(info.compress_size, 1) > self.MAX_RATIO:
-                raise QuarantineError("zip entry expansion ratio too high (possible zip bomb)")
+                zf.close(); raise QuarantineError("zip entry expansion ratio too high (possible zip bomb)")
         if total > self.MAX_TOTAL_BYTES:
-            raise QuarantineError("workbook uncompressed size exceeds limit")
+            zf.close(); raise QuarantineError("workbook uncompressed size exceeds limit")
         ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
         shared = []
         if "xl/sharedStrings.xml" in zf.namelist():
             try:
                 root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             except Exception:
-                raise QuarantineError("malformed shared strings table")
+                zf.close(); raise QuarantineError("malformed shared strings table")
             for si in root.iter(f"{ns}si"):
                 shared.append("".join(t.text or "" for t in si.iter(f"{ns}t")))
             if len(shared) > self.MAX_SHARED:
-                raise QuarantineError("shared string table too large")
+                zf.close(); raise QuarantineError("shared string table too large")
         sheet_name = next((n for n in zf.namelist() if n.startswith("xl/worksheets/sheet")), None)
         if not sheet_name:
+            zf.close()
             raise QuarantineError("no worksheet found in workbook")
         try:
-            root = ET.fromstring(zf.read(sheet_name))
+            sheet_xml = zf.read(sheet_name)
+        finally:
+            zf.close()  # R7: never leak the ZIP handle on success or failure paths below
+        try:
+            root = ET.fromstring(sheet_xml)
         except Exception:
             raise QuarantineError("malformed worksheet XML")
         # R6 WS2: map cells by their worksheet COORDINATES (r="C5"), never by XML
@@ -300,6 +328,15 @@ class ExcelAdapter:
         seen_canon = [c for c in col_canon.values() if c]
         if len(seen_canon) != len(set(seen_canon)):
             raise QuarantineError("duplicate canonical headers after alias mapping")
+        # R7 WS4 one schema-drift policy: unknown XLSX columns are preserved in
+        # provenance; unmapped financially-material columns quarantine (never dropped).
+        unknown_headers = sorted({str(cells_by_coord.get((header_row, ci), "")).strip()
+                                  for ci, c in col_canon.items() if c is None
+                                  and str(cells_by_coord.get((header_row, ci), "")).strip()})
+        _material = [u for u in unknown_headers if any(t in re.sub(r"[^a-z0-9]", "", u.lower())
+                                                       for t in ("tax", "amount", "value", "gstin", "itc", "credit", "blocked", "assessable"))]
+        if _material:
+            raise QuarantineError(f"unmapped potentially material XLSX columns would be discarded: {_material}")
         rows = []
         for rn in rows_present:
             if rn <= header_row:
@@ -310,7 +347,7 @@ class ExcelAdapter:
                     r[col_canon[ci]] = str(v).strip()
             if r.get("invoice_no"):
                 rows.append(r)
-        return rows, {"format": "excel", "parser_version": self.version}
+        return rows, {"format": "excel", "parser_version": self.version, "unknown_fields": unknown_headers}
 
 
 ADAPTERS = {"csv": CsvAdapter(), "json": JsonPortalAdapter(), "excel": ExcelAdapter()}

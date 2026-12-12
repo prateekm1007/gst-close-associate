@@ -21,10 +21,11 @@ class TestXSS(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_app_js_uses_no_innerhtml(self):
-        src = open(os.path.join(os.path.dirname(__file__), "..", "static", "app.js")).read()
+        with open(os.path.join(os.path.dirname(__file__), "..", "static", "app.js")) as _f:
+            src = _f.read()
         self.assertNotIn("innerHTML", src)
         self.assertIn("textContent", src)
 

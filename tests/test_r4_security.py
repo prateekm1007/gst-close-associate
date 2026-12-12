@@ -27,7 +27,7 @@ class TestR4Security(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def _job(self, cid, period):
         code, d = self.ca.call("POST", "/api/jobs", {"client_id": cid, "period": period})

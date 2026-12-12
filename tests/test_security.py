@@ -24,7 +24,7 @@ class TestSecurity(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_forged_header_grants_nothing(self):
         # The pre-R1 vector: X-User-Email claiming to be the CA, with no session.

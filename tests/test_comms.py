@@ -49,7 +49,7 @@ class TestComms(unittest.TestCase):
     def tearDownClass(cls):
         server.PROVIDER_URLS.update({"whatsapp": "", "email": ""})
         server.PROVIDER_SECRET = ""; server.WEBHOOK_SECRET = ""
-        cls.provider.shutdown(); cls.srv.shutdown()
+        cls.provider.shutdown(); cls.srv.shutdown(); cls.srv.server_close()
 
     def _webhook(self, payload, sign_with="webhook-secret", raw=None):
         raw = raw if raw is not None else json.dumps(payload).encode()

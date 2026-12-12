@@ -57,7 +57,7 @@ class TestAIIntegration(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_reconciliation_records_ai_decisions_and_explanations(self):
         _, d = self.ca.call("GET", f"/api/jobs/{ACME}")

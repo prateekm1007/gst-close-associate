@@ -23,7 +23,7 @@ class TestEvidence(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def _exc(self, inv, typ=None):
         _, d = self.ca.call("GET", f"/api/jobs/{ACME}")

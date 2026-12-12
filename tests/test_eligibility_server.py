@@ -27,7 +27,7 @@ class TestEligibilityServer(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_import_verified_evidence_moves_to_claim_ready(self):
         code, data = self.ca.call("POST", f"/api/jobs/{VERDE}/upload",

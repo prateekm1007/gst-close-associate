@@ -156,9 +156,9 @@ def run_synthetic(out_path=None, workdir=None):
         ca.call("POST", f"/api/jobs/{job}/timing", {"kind": "ca_review", "event": "start"})
         code, data = ca.call("POST", f"/api/jobs/{job}/approve", {"note": "pilot synthetic review"})
         assert code == 200, data
+        ca.call("POST", f"/api/jobs/{job}/timing", {"kind": "ca_review", "event": "stop"})
         code, data = ca.call("POST", f"/api/jobs/{job}/record-filing", {"acknowledgement": ack})
         assert code == 200, data
-        ca.call("POST", f"/api/jobs/{job}/timing", {"kind": "ca_review", "event": "stop"})
         ca.call("POST", f"/api/jobs/{job}/close", {})
 
     try:
@@ -247,7 +247,7 @@ def run_synthetic(out_path=None, workdir=None):
                 json.dump(report, f, indent=2)
         return report
     finally:
-        srv.shutdown()
+        srv.shutdown(); srv.server_close()
 
 
 def main():

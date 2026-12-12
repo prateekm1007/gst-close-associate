@@ -95,7 +95,7 @@ class TestCSVAndJSONAPI(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown()
+        cls.srv.shutdown(); cls.srv.server_close()
 
     def test_csv_alias_headers_ingested_via_adapter(self):
         csv_text = ("Invoice Number,Invoice Date,Supplier GSTIN,Supplier Name,Taxable Value,CGST Amount,SGST Amount,IGST Amount,Total Invoice Value,Tax Rate,Place of Supply\n"

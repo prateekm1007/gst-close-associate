@@ -35,12 +35,13 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gst_engine
 import gst_import
 import ai_worker
+import app_config
 from gst_engine import D, q, validate_gstin, gstin_checksum_digit
 
 AI_WORKER = ai_worker.AIWorker()  # bounded AI layer (R3 s.17); deterministic engine remains authoritative
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.environ.get("GST_DB_PATH") or os.path.join(ROOT, "gst.db")
+DB_PATH = app_config.resolve_db_path()  # shared resolver (R7 WS8); tests may patch server.DB_PATH
 PERIOD = "2026-11"
 MAX_UPLOAD_BYTES = 2_000_000
 SESSION_TTL_HOURS = 12
@@ -52,7 +53,7 @@ RESET_TOKEN_EXPOSED_FOR_TESTS = False  # demo/test harness only; NEVER enable in
 RULE_SET_NOTE = "see deploy/ENCRYPTION.md for at-rest strategy"
 COOKIE_SECURE = os.environ.get("GST_COOKIE_SECURE", "1") not in ("0", "false", "no")
 MAX_BODY_BYTES = 8_000_000
-DATA_DIR = os.environ.get("GST_DATA_DIR") or os.path.join(ROOT, "data")
+DATA_DIR = app_config.resolve_data_dir()
 DEMO_PERIOD = "2026-11"  # demo storyline only; production jobs use current_period()
 ENROLL_ONLY_ALLOWED = ("/api/auth/me", "/api/auth/logout", "/api/auth/change-password",
                        "/api/auth/mfa/enroll", "/api/auth/mfa/confirm")
@@ -136,7 +137,53 @@ def check_permission(user, action, exc=None):
     return True
 
 
-def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, content_type, raw, actor, invoice_key=""):
+def _validate_rcm_payment_meta(c, job_id, ikey, data):
+    """R7 WS1: substantive RCM payment metadata validation. Returns (meta, error)."""
+    job = c.execute("SELECT period FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not job:
+        return None, "job not found"
+    tax_period = str(data.get("tax_period") or "").strip()
+    if tax_period != job["period"]:
+        return None, f"tax_period {tax_period or 'MISSING'} does not match job period {job['period']}"
+    if not str(data.get("payment_date") or "").strip():
+        return None, "payment_date required"
+    challan = str(data.get("challan_ref") or "").strip()
+    if not challan:
+        return None, "challan_ref (CIN/receipt reference) required"
+    try:
+        amount = D(data.get("amount"))
+    except Exception:
+        return None, "amount must be numeric"
+    if amount <= 0:
+        return None, "amount must be positive"
+    split = data.get("tax_split") or {}
+    try:
+        split_total = sum(D(split.get(k, 0)) for k in ("cgst", "sgst", "igst", "cess"))
+    except Exception:
+        return None, "tax_split must be numeric cgst/sgst/igst/cess"
+    if abs(split_total - amount) > D("1.00"):
+        return None, f"amount {amount} != tax_split total {split_total} (tolerance Rs 1)"
+    inv = None
+    for r in c.execute("SELECT * FROM invoices WHERE job_id=? AND source='books'", (job_id,)):
+        if gst_engine.match_key({k: r[k] for k in r.keys()}) == ikey:
+            inv = r
+            break
+    if inv is None:
+        return None, "invoice not found in this job's books"
+    inv_tax = abs(D(inv["cgst"])) + abs(D(inv["sgst"])) + abs(D(inv["igst"])) + abs(D(inv["cess"] or 0))
+    if abs(inv_tax - amount) > D("1.00"):
+        return None, f"amount {amount} does not match invoice tax {inv_tax} (tolerance Rs 1)"
+    return {"tax_period": tax_period, "payment_date": str(data["payment_date"]),
+            "challan_ref": challan, "amount": str(amount),
+            "tax_split": {k: str(D(split.get(k, 0))) for k in ("cgst", "sgst", "igst", "cess")}}, None
+
+
+def _read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, content_type, raw, actor, invoice_key="", purpose="", meta=None):
     """Store actual document bytes, hash server-side, bind to firm/client/job/exception."""
     doc_id = str(uuid.uuid4())
     sha = hashlib.sha256(raw).hexdigest()
@@ -149,9 +196,9 @@ def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, conte
     scope_v = exception_id or job_id
     version = c.execute(f"SELECT COUNT(*) n FROM evidence_documents WHERE {scope_q}", (scope_v,)).fetchone()["n"] + 1
     retention = (utcnow() + timedelta(days=int(os.environ.get("GST_EVIDENCE_RETENTION_DAYS", "2920")))).strftime("%Y-%m-%d %H:%M:%S")
-    c.execute("INSERT INTO evidence_documents(id,firm_id,client_id,job_id,exception_id,invoice_key,filename,content_type,size_bytes,sha256,storage_path,"
-              "uploaded_by,verified_by,verified_at,version,retention_until,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
-              (doc_id, firm_id, client_id, job_id, exception_id, invoice_key, filename, content_type, len(raw), sha, rel, actor, "", "", version, retention))
+    c.execute("INSERT INTO evidence_documents(id,firm_id,client_id,job_id,exception_id,invoice_key,purpose,meta_json,filename,content_type,size_bytes,sha256,storage_path,"
+              "uploaded_by,verified_by,verified_at,version,retention_until,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+              (doc_id, firm_id, client_id, job_id, exception_id, invoice_key, purpose, json.dumps(meta or {}), filename, content_type, len(raw), sha, rel, actor, "", "", version, retention))
     audit(c, firm_id, job_id, actor, "evidence_uploaded", f"{filename} sha256={sha[:16]} version={version} size={len(raw)}")
     return {"id": doc_id, "sha256": sha, "version": version, "filename": filename}
 
@@ -234,7 +281,8 @@ CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, firm_id TEXT, email TEXT U
 CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id TEXT, firm_id TEXT, csrf_token TEXT, created_at TEXT, expires_at TEXT, last_seen_at TEXT DEFAULT '', scope TEXT DEFAULT 'full');
 CREATE TABLE IF NOT EXISTS mfa_recovery_codes(id TEXT PRIMARY KEY, user_id TEXT, code_hash TEXT, used_at TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS evidence_documents(id TEXT PRIMARY KEY, firm_id TEXT, client_id TEXT, job_id TEXT, exception_id TEXT DEFAULT '',
-  invoice_key TEXT DEFAULT '',
+  invoice_key TEXT DEFAULT '', purpose TEXT DEFAULT '', meta_json TEXT DEFAULT '{}',
+  substantive_verified_by TEXT DEFAULT '', substantive_verified_at TEXT DEFAULT '',
   filename TEXT, content_type TEXT, size_bytes INT, sha256 TEXT, storage_path TEXT, uploaded_by TEXT, verified_by TEXT DEFAULT '',
   verified_at TEXT DEFAULT '', version INT DEFAULT 1, retention_until TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS ai_decisions(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, worker_action TEXT, provider TEXT,
@@ -286,13 +334,16 @@ MIGRATIONS = {
     "sessions": [("last_seen_at", "TEXT DEFAULT ''"), ("scope", "TEXT DEFAULT 'full'")],
     "login_attempts": [("ip", "TEXT DEFAULT ''")],
     "audit_checkpoints": [("firm_id", "TEXT DEFAULT ''")],
-    "evidence_documents": [("invoice_key", "TEXT DEFAULT ''")],
+    "evidence_documents": [("invoice_key", "TEXT DEFAULT ''"), ("purpose", "TEXT DEFAULT ''"),
+                           ("meta_json", "TEXT DEFAULT '{}'"), ("substantive_verified_by", "TEXT DEFAULT ''"),
+                           ("substantive_verified_at", "TEXT DEFAULT ''")],
     "clients": [("is_qrmp", "INT DEFAULT 0"), ("whatsapp_opt_in", "INT DEFAULT 0"), ("contact_verified", "INT DEFAULT 0"),
                 ("legal_hold", "INT DEFAULT 0")],
     "jobs": [("data_hash", "TEXT"), ("attempt_count", "INT DEFAULT 0"), ("last_error", "TEXT")],
     "documents": [("version_no", "INT DEFAULT 1"), ("storage_path", "TEXT DEFAULT ''")],
     "exceptions": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence_ref", "TEXT DEFAULT ''"), ("updated_at", "TEXT"),
-                   ("evidence_id", "TEXT DEFAULT ''"), ("ai_explanation", "TEXT DEFAULT ''"), ("ai_needs_review", "INT DEFAULT 0")],
+                   ("evidence_id", "TEXT DEFAULT ''"), ("ai_explanation", "TEXT DEFAULT ''"), ("ai_needs_review", "INT DEFAULT 0"),
+                   ("resolved_raw_invoice", "TEXT DEFAULT ''")],
     "communications": [("event_id", "TEXT DEFAULT ''"), ("attempts", "INT DEFAULT 0"), ("last_error", "TEXT DEFAULT ''"),
                        ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'"),
                        ("claimed_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
@@ -556,7 +607,42 @@ def _normalize_declared_period(v):
     return None
 
 
-def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content_hash, meta=None, raw_bytes=None):
+def _promote_staged(staged):
+    for src, dst in staged or []:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        os.replace(src, dst)
+
+
+def _discard_staged(staged):
+    for src, _dst in staged or []:
+        try:
+            os.unlink(src)
+        except Exception:
+            pass
+
+
+def sweep_orphan_imports(c):
+    """Orphan reconciliation (R7 WS5): delete staged/final import files that no
+    documents row references (crash leftovers), pruning .staging leftovers."""
+    referenced = {r["storage_path"] for r in c.execute("SELECT storage_path FROM documents WHERE storage_path!=''")}
+    base = os.path.join(DATA_DIR, "imports")
+    removed = 0
+    if os.path.isdir(base):
+        for root, _dirs, files in os.walk(base):
+            for fn in files:
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, DATA_DIR)
+                if rel not in referenced:
+                    try:
+                        os.unlink(full); removed += 1
+                    except Exception:
+                        pass
+    if removed:
+        audit(c, "system", None, "system:retention", "orphan_import_files_cleaned", f"count={removed}")
+    return removed
+
+
+def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content_hash, meta=None, raw_bytes=None, _staged=None):
     declared = _normalize_declared_period((meta or {}).get("declared_period")) if meta else None
     if declared:
         job_row = c.execute("SELECT period FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -569,10 +655,17 @@ def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content
     if raw_bytes is not None:
         ext = {"csv": ".csv", "json": ".json", "excel": ".xlsx"}.get(fmt, ".bin")
         storage_path = os.path.join("imports", firm_id, doc_id + ext)
-        full = os.path.join(DATA_DIR, storage_path)
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "wb") as f:
+        final_full = os.path.join(DATA_DIR, storage_path)
+        # R7 WS5: staged private file first; promoted only after the caller's DB commit.
+        staging_full = os.path.join(DATA_DIR, "imports", ".staging", doc_id + ".tmp")
+        os.makedirs(os.path.dirname(staging_full), exist_ok=True)
+        with open(staging_full, "wb") as f:
             f.write(raw_bytes)
+        if _staged is not None:
+            _staged.append((staging_full, final_full))
+        else:
+            os.makedirs(os.path.dirname(final_full), exist_ok=True)
+            os.replace(staging_full, final_full)
     extracted = {"rows": len(rows), "format": fmt, "source": source, "parser_version": gst_import.PARSER_VERSION}
     if meta:
         extracted.update({k: v for k, v in meta.items() if v not in (None, "")})
@@ -592,7 +685,7 @@ def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content
     return len(rows)
 
 
-def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None):
+def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None, _staged=None):
     # R6 WS3: the real API path uses the versioned CSV adapter (alias canonicalisation,
     # duplicate-header quarantine) - not the legacy ad-hoc parser.
     try:
@@ -602,20 +695,20 @@ def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None):
     merged = dict(meta or {})
     merged.update({k: v for k, v in ameta.items() if k not in merged})
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "csv", sha256_hex(text), merged,
-                        raw_bytes=text.encode())
+                        raw_bytes=text.encode(), _staged=_staged)
 
 
-def _ingest_json(c, firm_id, job_id, source, text, filename, actor):
+def _ingest_json(c, firm_id, job_id, source, text, filename, actor, _staged=None):
     """Portal JSON via versioned adapter (R5 WS4): parse fully, then ingest."""
     try:
         rows, meta = gst_import.JsonPortalAdapter().parse(text)
     except gst_import.QuarantineError as e:
         raise ValueError(str(e))
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "json", sha256_hex(text), meta,
-                        raw_bytes=text.encode())
+                        raw_bytes=text.encode(), _staged=_staged)
 
 
-def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None):
+def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None, _staged=None):
     """XLSX via hardened versioned adapter (R5 WS4)."""
     try:
         rows, ameta = gst_import.ExcelAdapter().parse(raw)
@@ -624,7 +717,7 @@ def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None):
     merged = dict(meta or {})
     merged.update({k: v for k, v in ameta.items() if k not in merged})
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "excel", sha256_hex(raw), merged,
-                        raw_bytes=raw)
+                        raw_bytes=raw, _staged=_staged)
 
 
 def fingerprint(exc):
@@ -714,17 +807,31 @@ def _run_reconciliation(c, firm_id, job_id, actor):
             parts = doc["invoice_key"].split("|")
             if len(parts) == 3:
                 verified_keys.add((parts[0], parts[1], parts[2]))
-    # authorised resolutions: blockers a CA/staff resolved with verified evidence no
-    # longer block claim-readiness on rerun (e.g. norm-collision interpretation by CA)
+    # RCM verified keys: purpose-bound, CA-substantively-verified payment evidence only
+    rcm_verified_keys = set()
+    for doc in c.execute("SELECT * FROM evidence_documents WHERE job_id=? AND purpose='RCM_TAX_PAYMENT'"
+                         " AND verified_at!='' AND substantive_verified_at!=''", (job_id,)):
+        if doc["exception_id"]:
+            ex = c.execute("SELECT * FROM exceptions WHERE id=?", (doc["exception_id"],)).fetchone()
+            if ex:
+                rcm_verified_keys.add(gst_engine.match_key({"supplier_gstin": ex["supplier_gstin"],
+                                                            "invoice_no": ex["invoice_no"], "doc_type": ex["doc_type"]}))
+        elif doc["invoice_key"]:
+            parts = doc["invoice_key"].split("|")
+            if len(parts) == 3:
+                rcm_verified_keys.add((parts[0], parts[1], parts[2]))
+    # authorised resolutions (R7 exact raw identity): blockers resolved with verified
+    # evidence no longer block claim-readiness for that EXACT raw invoice on rerun
     resolved_blockers = set()
     for ex in c.execute("SELECT * FROM exceptions WHERE job_id=? AND status='resolved'", (job_id,)):
-        resolved_blockers.add((ex["type"], gst_engine.match_key({"supplier_gstin": ex["supplier_gstin"],
-                                                                  "invoice_no": ex["invoice_no"], "doc_type": ex["doc_type"]})))
+        raw_resolved = (ex["resolved_raw_invoice"] or ex["invoice_no"] or "").strip()
+        resolved_blockers.add((ex["type"], ex["supplier_gstin"], raw_resolved, ex["doc_type"]))
     portal_rows = load("gstr2b") + load("gstr2bq")
     results, exceptions, summary = gst_engine.reconcile(
         load("books"), portal_rows, client["state_code"], client["gstin"],
         prior_book_keys=prior_books, prior_claimed_keys=prior_claimed,
-        prior_portal_keys=prior_portal, verified_evidence_keys=verified_keys, resolved_blockers=resolved_blockers)
+        prior_portal_keys=prior_portal, verified_evidence_keys=verified_keys, resolved_blockers=resolved_blockers,
+        rcm_verified_keys=rcm_verified_keys)
     data_hash = _data_hash(c, job_id)
 
     c.execute("DELETE FROM recon_results WHERE job_id=?", (job_id,))
@@ -802,6 +909,14 @@ def _validate_ai_citations(c, firm_id, job, citations):
                             (cit.split(":", 1)[1], firm_id, job["id"])).fetchone()
             if not doc:
                 return cit
+            # R7: a document altered after verification must not remain a valid citation
+            try:
+                with open(os.path.join(DATA_DIR, doc["storage_path"]), "rb") as _f:
+                    _actual = hashlib.sha256(_f.read()).hexdigest()
+            except Exception:
+                return cit
+            if _actual != doc["sha256"]:
+                return cit
             continue
         if cit.startswith("evidence:"):
             ref = cit.split(":", 1)[1]
@@ -854,19 +969,27 @@ def enrich_exceptions(c, firm_id, job_id, actor="system:ai-worker"):
     return n
 
 
-def _quarantine_upload(c, firm_id, job_id, source, filename, raw_bytes, actor, reason, fmt):
+def _quarantine_upload(c, firm_id, job_id, source, filename, raw_bytes, actor, reason, fmt, _staged=None):
     """Retain quarantined originals durably (R6 WS5): bytes + hash + binding +
-    reason + parser version. Quarantined data NEVER enters invoices."""
+    reason + parser version. Quarantined data NEVER enters invoices.
+    R7 WS5: bytes are staged and promoted only after the caller's commit, so a
+    DB failure leaves neither orphan files nor partial metadata."""
     doc_id = str(uuid.uuid4())
     ext = {"csv": ".csv", "json": ".json", "excel": ".xlsx"}.get(fmt, ".bin")
     storage_path = ""
     h = sha256_hex(raw_bytes or b"")
     if raw_bytes is not None:
         storage_path = os.path.join("imports", firm_id, doc_id + ext)
-        full = os.path.join(DATA_DIR, storage_path)
-        os.makedirs(os.path.dirname(full), exist_ok=True)
-        with open(full, "wb") as f:
+        final_full = os.path.join(DATA_DIR, storage_path)
+        staging_full = os.path.join(DATA_DIR, "imports", ".staging", doc_id + ".tmp")
+        os.makedirs(os.path.dirname(staging_full), exist_ok=True)
+        with open(staging_full, "wb") as f:
             f.write(raw_bytes)
+        if _staged is not None:
+            _staged.append((staging_full, final_full))
+        else:
+            os.makedirs(os.path.dirname(final_full), exist_ok=True)
+            os.replace(staging_full, final_full)
     version = _doc_version(c, firm_id, job_id, source)
     c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,storage_path,created_at)"
               " VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now'))",
@@ -1236,7 +1359,8 @@ class Handler(BaseHTTPRequestHandler):
         fp = os.path.join(ROOT, "static", name)
         if not os.path.exists(fp):
             self.send_response(404); self.end_headers(); return
-        data = open(fp, "rb").read()
+        with open(fp, "rb") as _f:
+            data = _f.read()
         ctype = {"index.html": "text/html; charset=utf-8", "app.js": "text/javascript", "styles.css": "text/css"}[name]
         self.send_response(200)
         self.send_header("Content-Type", ctype)
@@ -1355,7 +1479,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "evidence not found"}, 404)
                 path = os.path.join(DATA_DIR, doc["storage_path"])
                 try:
-                    raw = open(path, "rb").read()
+                    with open(path, "rb") as _f:
+                        raw = _f.read()
                 except Exception:
                     return self.send_json({"error": "evidence file missing", "code": "EVIDENCE_MISSING"}, 500)
                 if hashlib.sha256(raw).hexdigest() != doc["sha256"]:
@@ -1753,6 +1878,7 @@ class Handler(BaseHTTPRequestHandler):
                             _miq = (int(job["period"].split("-")[1]) - 1) % 3 + 1
                             if _miq in (1, 2):
                                 return self.send_json({"error": "QRMP taxpayers have no monthly GSTR-2B in M1/M2; ingest GSTR-2BQ on the quarter-end (M3) job", "code": "QRMP_NO_MONTHLY_PORTAL"}, 409)
+                        _staged = []
                         try:
                             if _is_excel:
                                 if not safe_name.lower().endswith(".xlsx"):
@@ -1763,40 +1889,56 @@ class Handler(BaseHTTPRequestHandler):
                                     return self.send_json({"error": "content_base64 invalid"}, 422)
                                 if len(_raw) > MAX_UPLOAD_BYTES:
                                     return self.send_json({"error": "upload exceeds limit"}, 413)
-                                n = _ingest_excel(c, firm, jid, _source, _raw, safe_name, actor, _declared_meta)
+                                n = _ingest_excel(c, firm, jid, _source, _raw, safe_name, actor, _declared_meta, _staged=_staged)
                             elif _is_json:
                                 if not safe_name.lower().endswith(".json"):
                                     return self.send_json({"error": "JSON upload must be a .json file"}, 422)
-                                n = _ingest_json(c, firm, jid, _source, text, safe_name, actor)
+                                n = _ingest_json(c, firm, jid, _source, text, safe_name, actor, _staged=_staged)
                             else:
                                 if not safe_name.lower().endswith(".csv"):
                                     return self.send_json({"error": "CSV upload must be a .csv file"}, 422)
-                                n = _ingest_csv(c, firm, jid, _source, text, safe_name, actor, _declared_meta)
+                                n = _ingest_csv(c, firm, jid, _source, text, safe_name, actor, _declared_meta, _staged=_staged)
                         except PeriodMismatchError as pe:
-                            c.rollback()
+                            c.rollback(); _discard_staged(_staged)
                             _raw_q = _raw if _is_excel else (text or "").encode()
                             _fmt_q = "excel" if _is_excel else ("json" if _is_json else "csv")
-                            _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(pe), _fmt_q)
-                            c.commit()
+                            _qstaged = []
+                            try:
+                                _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(pe), _fmt_q, _staged=_qstaged)
+                                c.commit(); _promote_staged(_qstaged)
+                            except Exception:
+                                c.rollback(); _discard_staged(_qstaged)
                             return self.send_json({"error": str(pe), "code": "PERIOD_MISMATCH", "quarantined": True}, 409)
                         except ValueError as ve:
-                            c.rollback()
+                            c.rollback(); _discard_staged(_staged)
                             _raw_q = _raw if _is_excel else (text or "").encode()
                             _fmt_q = "excel" if _is_excel else ("json" if _is_json else "csv")
-                            _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(ve), _fmt_q)
+                            _qstaged = []
+                            try:
+                                _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(ve), _fmt_q, _staged=_qstaged)
+                                c.commit(); _promote_staged(_qstaged)
+                                return self.send_json({"error": str(ve), "quarantined": True}, 422)
+                            except Exception:
+                                c.rollback(); _discard_staged(_qstaged)
+                                return self.send_json({"error": str(ve), "quarantined": False}, 422)
+                        except Exception as ex:
+                            # R7 WS5: DB failures mid-ingest roll back fully - no partial
+                            # rows, no orphan staged files, JSON 500 (never a dropped connection)
+                            c.rollback(); _discard_staged(_staged)
+                            audit(c, firm, jid, actor, "import_failed_rollback", str(ex)[:200])
                             c.commit()
-                            return self.send_json({"error": str(ve), "quarantined": True}, 422)
+                            return self.send_json({"error": "import failed and was rolled back", "detail": str(ex)[:200]}, 500)
                         if job["status"] in ("documents_requested", "awaiting_client"):
                             try_transition(c, firm, jid, "documents_received", actor, "upload")
                         try:
                             summary = _run_reconciliation(c, firm, jid, actor)
                         except Exception as ex:
-                            c.rollback()
+                            c.rollback(); _discard_staged(_staged)
                             c.execute("UPDATE jobs SET attempt_count=attempt_count+1,last_error=? WHERE id=?", (str(ex)[:500], jid))
                             audit(c, firm, jid, actor, "reconciliation_failed", str(ex)[:300])
                             c.commit()
                             return self.send_json({"error": "reconciliation failed; data retained, use retry-reconciliation", "detail": str(ex)[:200]}, 500)
-                        c.commit()
+                        c.commit(); _promote_staged(_staged)
                         enrich_exceptions(c, firm, jid); c.commit()
                         return self.send_json({"rows": n, "summary": summary, "status": self.new_status(c, jid)})
                     elif kind == "invoice_text":
@@ -1922,8 +2064,14 @@ class Handler(BaseHTTPRequestHandler):
                         ikey = gst_engine.match_key({"supplier_gstin": data.get("supplier_gstin", ""),
                                                     "invoice_no": data.get("invoice_no", ""),
                                                     "doc_type": data.get("doc_type", "INV")})
+                        purpose = (data.get("purpose") or "").strip()
+                        _meta = None
+                        if purpose == "RCM_TAX_PAYMENT":
+                            _meta, _err = _validate_rcm_payment_meta(c, jid, ikey, data)
+                            if _err:
+                                return self.send_json({"error": _err, "code": "RCM_EVIDENCE_INVALID"}, 422)
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
-                                              ctype, raw, actor, invoice_key="|".join(ikey))
+                                              ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
                         c.commit()
                         return self.send_json({"evidence_id": doc["id"], "sha256": doc["sha256"], "version": doc["version"]}, 201)
@@ -1938,12 +2086,19 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": "four-eyes: the uploader cannot verify job-level evidence", "code": "SAME_USER_VERIFICATION"}, 403)
                         path = os.path.join(DATA_DIR, doc["storage_path"])
                         try:
-                            actual = hashlib.sha256(open(path, "rb").read()).hexdigest()
+                            actual = hashlib.sha256(_read_bytes(path)).hexdigest()
                         except Exception:
                             return self.send_json({"error": "evidence file missing", "code": "EVIDENCE_MISSING"}, 422)
                         if actual != doc["sha256"]:
                             return self.send_json({"error": "evidence integrity check failed", "code": "EVIDENCE_INTEGRITY_FAILED"}, 422)
-                        c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now') WHERE id=?", (actor, doc["id"]))
+                        if doc["purpose"] == "RCM_TAX_PAYMENT" and user["role"] != "ca":
+                            return self.send_json({"error": "RCM payment evidence requires CA substantive verification", "code": "CA_SUBSTANTIVE_VERIFICATION_REQUIRED"}, 403)
+                        if doc["purpose"] == "RCM_TAX_PAYMENT":
+                            c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now'),"
+                                      " substantive_verified_by=?, substantive_verified_at=datetime('now') WHERE id=?",
+                                      (actor, actor, doc["id"]))
+                        else:
+                            c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now') WHERE id=?", (actor, doc["id"]))
                         invalidate_approval(c, firm, jid, actor, "job evidence verified after approval")
                         audit(c, firm, jid, actor, "evidence_verified", f"doc={doc['id']} sha256={doc['sha256'][:16]} job_level=1")
                         c.commit()
@@ -1975,7 +2130,16 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": "evidence exceeds 5MB"}, 413)
                         if not raw:
                             return self.send_json({"error": "empty evidence"}, 422)
-                        doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor)
+                        purpose = (data.get("purpose") or "").strip()
+                        _meta = None
+                        _ikey_exc = gst_engine.match_key({"supplier_gstin": ex["supplier_gstin"],
+                                                          "invoice_no": ex["invoice_no"], "doc_type": ex["doc_type"]})
+                        if purpose == "RCM_TAX_PAYMENT":
+                            _meta, _err = _validate_rcm_payment_meta(c, jid, _ikey_exc, data)
+                            if _err:
+                                return self.send_json({"error": _err, "code": "RCM_EVIDENCE_INVALID"}, 422)
+                        doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor,
+                                              invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
                         c.commit()
                         return self.send_json({"evidence_id": doc["id"], "sha256": doc["sha256"], "version": doc["version"]}, 201)
@@ -1996,17 +2160,24 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": "four-eyes: the uploader cannot verify high-risk evidence", "code": "SAME_USER_VERIFICATION"}, 403)
                         if ex["type"] in CA_ONLY_VERIFY_TYPES and user["role"] != "ca":
                             return self.send_json({"error": "this evidence category requires CA verification", "code": "PERMISSION_DENIED"}, 403)
+                        if doc["purpose"] == "RCM_TAX_PAYMENT" and user["role"] != "ca":
+                            return self.send_json({"error": "RCM payment evidence requires CA substantive verification", "code": "CA_SUBSTANTIVE_VERIFICATION_REQUIRED"}, 403)
                         # integrity re-check at verification time
                         path = os.path.join(DATA_DIR, doc["storage_path"])
                         try:
-                            actual = hashlib.sha256(open(path, "rb").read()).hexdigest()
+                            actual = hashlib.sha256(_read_bytes(path)).hexdigest()
                         except Exception:
                             return self.send_json({"error": "evidence file missing/unreadable", "code": "EVIDENCE_MISSING"}, 422)
                         if actual != doc["sha256"]:
                             audit(c, firm, jid, actor, "evidence_integrity_failed", f"doc={doc['id']}")
                             c.commit()
                             return self.send_json({"error": "evidence integrity check failed (hash mismatch)", "code": "EVIDENCE_INTEGRITY_FAILED"}, 422)
-                        c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now') WHERE id=?", (actor, doc["id"]))
+                        if doc["purpose"] == "RCM_TAX_PAYMENT":
+                            c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now'),"
+                                      " substantive_verified_by=?, substantive_verified_at=datetime('now') WHERE id=?",
+                                      (actor, actor, doc["id"]))
+                        else:
+                            c.execute("UPDATE evidence_documents SET verified_by=?, verified_at=datetime('now') WHERE id=?", (actor, doc["id"]))
                         invalidate_approval(c, firm, jid, actor, "evidence verified after approval")
                         audit(c, firm, jid, actor, "evidence_verified", f"doc={doc['id']} sha256={doc['sha256'][:16]}")
                         c.commit()
@@ -2026,6 +2197,18 @@ class Handler(BaseHTTPRequestHandler):
                     note = data.get("note", "")
                     if not note:
                         return self.send_json({"error": "resolution_note required"}, 422)
+                    # R7: collision resolution must identify the EXACT raw invoice authorised
+                    resolved_raw = ""
+                    if ex["type"] == "INVOICE_NORM_COLLISION":
+                        resolved_raw = str(data.get("resolved_raw_invoice") or "").strip()
+                        if not resolved_raw:
+                            return self.send_json({"error": "resolved_raw_invoice is required to resolve a normalisation collision (exact raw invoice authorised)", "code": "RESOLVED_RAW_INVOICE_REQUIRED"}, 422)
+                        _norm = gst_engine.normalize_invoice_no(ex["invoice_no"])
+                        _raws = {(r["invoice_no"] or "").strip() for r in c.execute(
+                            "SELECT invoice_no FROM invoices WHERE job_id=? AND source='books'", (jid,))
+                            if gst_engine.normalize_invoice_no(r["invoice_no"]) == _norm}
+                        if resolved_raw not in _raws:
+                            return self.send_json({"error": f"resolved_raw_invoice {resolved_raw!r} is not in the collision group {_raws}", "code": "RAW_INVOICE_NOT_IN_COLLISION_GROUP"}, 422)
                     # R3 real evidence: blocking resolutions require a VERIFIED evidence
                     # document bound to this exception. A non-empty string is not proof.
                     evidence_id = data.get("evidence_id") or ""
@@ -2043,8 +2226,8 @@ class Handler(BaseHTTPRequestHandler):
                                                "code": "EVIDENCE_REQUIRED"}, 422)
                     invalidate_approval(c, firm, jid, actor, "exception resolved after approval")
                     c.execute("UPDATE exceptions SET status='resolved', resolution_note=?, evidence_ref=?, evidence_id=?, resolved_by=?,"
-                              " resolved_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
-                              (note, evidence_ref, evidence_id, actor, eid))
+                              " resolved_raw_invoice=?, resolved_at=datetime('now'), updated_at=datetime('now') WHERE id=?",
+                              (note, evidence_ref, evidence_id, actor, resolved_raw, eid))
                     c.execute("UPDATE jobs SET human_interventions=human_interventions+1 WHERE id=?", (jid,))
                     remaining_block = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND blocks_filing=1", (jid,)).fetchone()["n"]
                     if remaining_block == 0 and self.new_status(c, jid) in ("exceptions_open", "awaiting_verification"):
@@ -2560,6 +2743,8 @@ def _scheduler_loop(interval_seconds=300):
                 ensure_period_jobs(c, current_period())
                 recover_interrupted(c, actor="system:scheduler")
                 retention_sweep(c)
+                sweep_orphan_imports(c)
+                c.commit()
                 for _job in c.execute("SELECT DISTINCT firm_id,job_id FROM exceptions WHERE status='open' AND (ai_explanation='' OR ai_explanation IS NULL) LIMIT 20"):
                     enrich_exceptions(c, _job["firm_id"], _job["job_id"], actor="system:scheduler")
                 c.commit()

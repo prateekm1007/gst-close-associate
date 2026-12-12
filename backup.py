@@ -17,7 +17,8 @@ MAGIC = b"GSTENC1\n"
 
 def _key(args, salt):
     if args.key_file:
-        raw = open(args.key_file, "rb").read()
+        with open(args.key_file, "rb") as _kf:
+            raw = _kf.read()
         if len(raw) != 32:
             raise SystemExit("key file must contain exactly 32 raw bytes")
         return raw
@@ -43,7 +44,8 @@ def _snapshot_bytes(db_path):
         with dst:
             src.backup(dst)
         dst.close(); src.close()
-        return open(tmp, "rb").read()
+        with open(tmp, "rb") as _f:
+            return _f.read()
     finally:
         # R4: plaintext temp snapshot must never survive an interrupted backup
         try:
@@ -53,10 +55,9 @@ def _snapshot_bytes(db_path):
 
 
 def resolved_db_path(explicit=None):
-    """One resolved configuration shared with the server (R5 WS2): explicit
-    --db, else GST_DB_PATH, else <repo>/gst.db - always absolute+symlink-resolved."""
-    p = explicit or os.environ.get("GST_DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "gst.db")
-    return os.path.realpath(p)
+    """Shared resolver (app_config): explicit --db > GST_DB_PATH > repo default."""
+    import app_config
+    return app_config.resolve_db_path(explicit)
 
 
 def _is_production(args):
@@ -100,7 +101,8 @@ def do_backup(args):
 
 
 def do_decrypt(args):
-    raw = open(args.decrypt, "rb").read()
+    with open(args.decrypt, "rb") as _f:
+        raw = _f.read()
     if not raw.startswith(MAGIC):
         raise SystemExit("input is not an encrypted GST backup (bad magic)")
     off = len(MAGIC)

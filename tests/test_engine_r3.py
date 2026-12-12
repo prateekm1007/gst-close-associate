@@ -100,7 +100,7 @@ class TestEngineR3(unittest.TestCase):
         # clean RCM WITH verified payment evidence document -> eligible (R6: flag+ref alone is not proof)
         b2 = row("RCM-Z", rcm_flag="Y", rcm_tax_paid="Y", rcm_payment_ref="CH-2")
         p2 = row("RCM-Z", ims_applicable="N", itc_category_applicable="N")
-        _, _, s2 = e.reconcile([b2], [p2], "27", verified_evidence_keys={e.match_key(b2)})
+        _, _, s2 = e.reconcile([b2], [p2], "27", rcm_verified_keys={e.match_key(b2)})
         self.assertEqual(s2["itc_eligible_recommended"], "1800.00")
         # same clean RCM without verified evidence -> conditional, not eligible
         _, excs3, s3 = e.reconcile([b2], [p2], "27")

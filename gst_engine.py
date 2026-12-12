@@ -317,7 +317,8 @@ def filing_schedule(period, is_qrmp=False, state_code=""):
 
 def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLERANCE,
               prior_period_keys=None, prior_book_keys=None, prior_claimed_keys=None,
-              prior_portal_keys=None, verified_evidence_keys=None, resolved_blockers=None):
+              prior_portal_keys=None, verified_evidence_keys=None, resolved_blockers=None,
+              rcm_verified_keys=None):
     """Returns (results, exceptions, summary). Pure & deterministic, order-independent.
     prior_claimed_keys: match_key()s whose ITC was already claimed+approved/filed in
     an earlier period (hard duplicate). prior_book_keys: earlier-period book entries
@@ -329,7 +330,11 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     prior_book_keys = set(prior_book_keys or set())
     prior_portal_keys = set(prior_portal_keys or set())  # informational only - never a blocker
     verified_evidence_keys = set(verified_evidence_keys or set())
-    resolved_blockers = set(resolved_blockers or set())  # {(type, match_key)} authorised-CA-resolved
+    # R7: resolved blockers are EXACT raw-invoice identities:
+    # {(exception_type, supplier_gstin, raw_invoice_no_exact, doc_type)} - a group-level
+    # normalised key must never authorise a different raw invoice.
+    resolved_blockers = set(resolved_blockers or set())
+    rcm_verified_keys = set(rcm_verified_keys or set())
     books = aggregate_line_rows(list(books))
     portal = aggregate_line_rows(list(portal))
     portal_by_key = {}
@@ -352,14 +357,14 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     seen = {}
     layer_totals = {"potential": Decimal("0"), "evidence_verified": Decimal("0"), "claim_ready": Decimal("0")}
 
-    def _eligibility_decision(blockers, key, channel, potential, verified):
+    def _eligibility_decision(blockers, key, channel, potential, verified, raw_invoice=""):
         """Unified eligibility gate (R5 WS1 / R6 WS1): one deterministic decision for
         every channel, driven by EXPLICIT per-row blockers (R6 fix: global pre-loop
         exceptions such as norm collisions are recorded explicitly per row, not via
         exception-list slicing). Verified evidence NEVER overrides a blocker:
         claim-ready requires the verified amount AND an empty blocker set.
         Severity (info/medium/high) is presentation only - blockers are blockers."""
-        uniq = sorted({b for b in blockers if (b, key) not in resolved_blockers})
+        uniq = sorted({b for b in blockers if (b, key[0], raw_invoice, key[2]) not in resolved_blockers})
         ready = verified if not uniq else Decimal("0")
         return ({"channel": channel, "blockers": uniq,
                  "potential_amount": str(q(potential)), "evidence_verified_amount": str(q(verified)),
@@ -577,7 +582,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 f"Import invoice {b.get('invoice_no')}: IGST via bill of entry (tax Rs {s_tax}), claimed outside GSTR-2B matching.",
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
                 f"books:{b.get('invoice_no')} import")
-            _dec, _ready = _eligibility_decision(row_blockers, key, "import", s_tax, _imp_verified)
+            _dec, _ready = _eligibility_decision(row_blockers, key, "import", s_tax, _imp_verified, (b.get("invoice_no") or "").strip())
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _imp_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
@@ -609,7 +614,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 _isd_verified = s_tax
             buckets["isd_verified"] += _isd_verified
             buckets["isd_itc"] += s_tax
-            _dec, _ready = _eligibility_decision(row_blockers, key, "isd", s_tax, _isd_verified)
+            _dec, _ready = _eligibility_decision(row_blockers, key, "isd", s_tax, _isd_verified, (b.get("invoice_no") or "").strip())
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _isd_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
@@ -742,7 +747,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 # typed reference AND a server-verified payment evidence document bound
                 # to this invoice. A flag/reference string alone is never proof.
                 _rcm_clean = status.startswith("MATCHED") and key not in invalid_portal_keys and key not in dup_portal_keys
-                if _rcm_clean and truthy(b.get("rcm_tax_paid")) and (b.get("rcm_payment_ref") or "").strip() and key in verified_evidence_keys:
+                if _rcm_clean and truthy(b.get("rcm_tax_paid")) and (b.get("rcm_payment_ref") or "").strip() and key in rcm_verified_keys:
                     buckets["eligible"] += s_tax; row_verified = s_tax
                 else:
                     blk("RCM_ITC_CONDITIONAL")
@@ -759,7 +764,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 buckets["eligible"] += s_tax; row_verified = s_tax
 
         _dec, _ready = _eligibility_decision(row_blockers, key, "rcm" if truthy(b.get("rcm_flag")) else "normal",
-                                             row_potential, row_verified)
+                                             row_potential, row_verified, (b.get("invoice_no") or "").strip())
         layer_totals["potential"] += row_potential
         layer_totals["evidence_verified"] += row_verified
         layer_totals["claim_ready"] += _ready
