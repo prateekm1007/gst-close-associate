@@ -5,7 +5,7 @@ import base64, hashlib, os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server
-from test_api import Client, CA, STAFF, upload_verified_evidence
+from test_api import Client, CA, STAFF, upload_verified_evidence, valid_pdf_bytes
 
 HDR = "invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,ims_applicable,itc_category_applicable\n"
 ACME = "job-cl-acme-2026-11"
@@ -132,10 +132,7 @@ class TestR8Evidence(unittest.TestCase):
                                    "supplier_gstin": MH, "invoice_no": "RCM-9", "doc_type": "INV"})
         self.assertEqual(code, 422)
         # valid upload (staff) -> integrity verify by CA -> still NOT claim-ready
-        _pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-                b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-                b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-                b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
+        _pdf = valid_pdf_bytes()
         code, up = self.staff.call("POST", f"/api/jobs/{job}/evidence/upload",
                                    {"filename": "challan.pdf", "content_type": "application/pdf",
                                     "content_base64": base64.b64encode(_pdf).decode(),

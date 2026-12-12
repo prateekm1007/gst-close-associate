@@ -290,13 +290,22 @@ def _validate_rcm_payment_meta(c, job_id, ikey, data):
 
 
 def _safe_upload_filename(name):
-    """Shared filename policy (R10 §3): reject CR/LF/NUL/control chars and any
-    path separator; legitimate Unicode filenames are preserved."""
+    """Shared filename policy (R10 §3 + corrective §7): reject CR/LF/NUL, C0 and
+    C1 controls, DEL, Unicode format/control characters (category Cf/Cc/Cs,
+    Zl/Zp — including bidi overrides U+202A–202E and isolates U+2066–2069) and
+    any path separator; legitimate Unicode names (e.g. Devanagari) preserved."""
     if not name or name in (".", ".."):
         return False
     if "/" in name or "\\" in name:
         return False
-    return all(32 <= ord(ch) != 127 for ch in name)
+    import unicodedata
+    for ch in name:
+        o = ord(ch)
+        if o < 32 or o == 127 or 128 <= o <= 159:
+            return False
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp"):
+            return False
+    return True
 
 
 def _content_disposition(filename):
@@ -307,6 +316,51 @@ def _content_disposition(filename):
     return f"attachment; filename=\"{ascii_fb}\"; filename*=UTF-8''{utf8}"
 
 
+def _reset_encryption_key():
+    """32-byte AES key from GST_RESET_ENCRYPTION_KEY (hex), or None."""
+    raw = os.environ.get("GST_RESET_ENCRYPTION_KEY", "")
+    try:
+        key = bytes.fromhex(raw) if raw else b""
+        return key if len(key) == 32 else None
+    except Exception:
+        return None
+
+
+def _encrypt_reset_payload(token):
+    """Build the at-rest outbox body carrying ENC1:<nonce_hex>:<b64 ciphertext>.
+    Returns None when no valid key is configured or encryption fails — callers
+    must then NOT create/dispatch a usable token (fail closed)."""
+    key = _reset_encryption_key()
+    if not key:
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+        nonce = os.urandom(12)
+        ct = _AESGCM(key).encrypt(nonce, token.encode(), b"pwreset")
+        return ("Use this single-use reset token within {} minutes (encrypted at rest): ENC1:{}:{}"
+                .format(RESET_TOKEN_TTL_MINUTES, nonce.hex(), base64.b64encode(ct).decode()))
+    except Exception:
+        return None
+
+
+def _decrypt_reset_token_from_body(body):
+    """In-memory-only decryption immediately before provider delivery.
+    Returns the token string or None (missing/invalid key or payload). The
+    plaintext is never persisted by this server code path."""
+    try:
+        m = re.search(r"ENC1:([0-9a-fA-F]+):([A-Za-z0-9+/=]+)", body or "")
+        if not m:
+            return None
+        key = _reset_encryption_key()
+        if not key:
+            return None
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+        pt = _AESGCM(key).decrypt(bytes.fromhex(m.group(1)), base64.b64decode(m.group(2)), b"pwreset")
+        return pt.decode()
+    except Exception:
+        return None
+
+
 def _read_bytes(path):
     with open(path, "rb") as f:
         return f.read()
@@ -315,76 +369,69 @@ def _read_bytes(path):
 _MAGIC_BY_EXT = {".pdf": b"%PDF-", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8"}
 
 
+# R10 corrective §4: genuine parsing/decoding with maintained libraries
+# (pypdf + Pillow), replacing handcrafted byte heuristics. A file qualifies
+# only if it FULLY parses/decodes. Resource limits: PDF <= 200 pages (plus the
+# callers' 5MB attachment cap); images <= 12000px/side and <= 40M pixels with
+# Pillow's decompression-bomb warning treated as a failure. Marker-satisfying
+# fabrications (balanced obj/endobj + trailer + EOF, valid PNG CRCs over
+# corrupt IDAT, JPEG SOF/SOS/EOI around garbage entropy) fail here.
+PDF_MAX_PAGES = 200
+IMAGE_MAX_SIDE = 12000
+IMAGE_MAX_PIXELS = 40_000_000
+
+
 def _validate_pdf_structure(raw):
-    """Real PDF structural validation (R10 WS2): header version, EOF marker,
-    startxref, balanced object/endobj pairs and a trailer/XRef. Prefix-only
-    payloads (e.g. b'%PDF-challan') fail."""
-    if not raw or len(raw) < 120:
+    """Parse with pypdf in strict mode; every page object must resolve."""
+    if not raw:
         return False
-    if not re.match(rb"%PDF-\d\.\d", raw[:8]):
+    try:
+        import io as _io
+        from pypdf import PdfReader
+        reader = PdfReader(_io.BytesIO(raw), strict=True)
+        if reader.is_encrypted and not reader.decrypt(""):
+            return False
+        pages = reader.pages
+        if not (1 <= len(pages) <= PDF_MAX_PAGES):
+            return False
+        for page in pages:
+            _ = page.mediabox  # force page-object resolution under strict parsing
+        return True
+    except Exception:
         return False
-    tail = raw[-2048:]
-    if b"%%EOF" not in tail or b"startxref" not in tail:
+
+
+def _validate_image_structure(raw, expected_format):
+    """Fully decode with Pillow; format must match the declared extension."""
+    if not raw:
         return False
-    objs = len(re.findall(rb"\d+\s+\d+\s+obj\b", raw))
-    endobjs = raw.count(b"endobj")
-    if objs < 1 or objs != endobjs:
+    try:
+        import io as _io
+        import warnings as _warnings
+        from PIL import Image, ImageFile
+        ImageFile.LOAD_TRUNCATED_IMAGES = False
+        with _warnings.catch_warnings():
+            _warnings.filterwarnings("error", category=Image.DecompressionBombWarning)
+            with Image.open(_io.BytesIO(raw)) as img:
+                if img.format != expected_format:
+                    return False
+                w, h = img.size
+                if w < 1 or h < 1 or w > IMAGE_MAX_SIDE or h > IMAGE_MAX_SIDE or w * h > IMAGE_MAX_PIXELS:
+                    return False
+                img.load()  # full decode of image data, not just headers
+        with Image.open(_io.BytesIO(raw)) as img2:
+            img2.verify()
+        return True
+    except Exception:
         return False
-    if b"trailer" not in raw and b"/XRef" not in raw:
-        return False
-    return True
 
 
 def _validate_png_structure(raw):
-    import struct as _struct, zlib as _zlib
-    if not raw or not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return False
-    pos, seen_ihdr, seen_iend = 8, False, False
-    while pos + 8 <= len(raw):
-        (length,) = _struct.unpack(">I", raw[pos:pos + 4])
-        ctype = raw[pos + 4:pos + 8]
-        end = pos + 8 + length + 4
-        if end > len(raw) or length > 10_000_000:
-            return False
-        (crc_stored,) = _struct.unpack(">I", raw[pos + 8 + length:end])
-        if _zlib.crc32(raw[pos + 4:pos + 8 + length]) & 0xFFFFFFFF != crc_stored:
-            return False
-        if ctype == b"IHDR":
-            if seen_ihdr or length != 13:
-                return False
-            seen_ihdr = True
-        if ctype == b"IEND":
-            seen_iend = True
-            return seen_ihdr and end == len(raw)
-        pos = end
-    return False
+    return _validate_image_structure(raw, "PNG")
 
 
 def _validate_jpeg_structure(raw):
-    if not raw or not raw.startswith(b"\xff\xd8"):
-        return False
-    pos, seen_sof, seen_sos = 2, False, False
-    while pos + 1 < len(raw):
-        if raw[pos] != 0xFF:
-            return False
-        marker = raw[pos + 1]
-        if marker == 0xD9:  # EOI
-            return seen_sof and seen_sos and pos + 2 == len(raw)
-        if marker == 0xD8 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
-            pos += 2
-            continue
-        if pos + 4 > len(raw):
-            return False
-        seglen = (raw[pos + 2] << 8) | raw[pos + 3]
-        if marker == 0xDA:  # SOS: entropy data follows until EOI
-            seen_sos = True
-            return seen_sof and raw.rstrip(b"\r\n\t ").endswith(b"\xff\xd9")
-        if marker in (0xC0, 0xC1, 0xC2):
-            seen_sof = True
-        if seglen < 2 or pos + 2 + seglen > len(raw):
-            return False
-        pos += 2 + seglen
-    return False
+    return _validate_image_structure(raw, "JPEG")
 
 
 def _validate_document_structure(filename, raw):
@@ -449,13 +496,49 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
             return "document_ref required for ISD distribution evidence"
         if (inv["isd_document_ref"] or "").strip() and ref != inv["isd_document_ref"].strip():
             return "document_ref does not match the invoice ISD reference"
+    elif purpose == "S16_EXCEPTION":
+        # R10 corrective §2: structured, invoice-bound statutory metadata for the
+        # Section 16(6) cancellation/revocation exception. The document must
+        # carry parseable order dates (and order references where the client
+        # record has them); CA substantive review remains a separate step.
+        def _pdate(key):
+            v = str(data.get(key) or "").strip()
+            if not v:
+                return None
+            try:
+                return datetime.strptime(v, "%Y-%m-%d").date()
+            except Exception:
+                return False
+        _order = _pdate("cancellation_order_date")
+        _eff = _pdate("cancellation_effective_date")
+        _rev = _pdate("revocation_order_date")
+        if _order is False or _eff is False or _rev is False:
+            return "cancellation/revocation dates must be valid YYYY-MM-DD dates"
+        if _order is None and _rev is None:
+            return "S16_EXCEPTION evidence requires cancellation_order_date and revocation_order_date (Section 16(6) orders)"
+        if _order is not None and _rev is not None and _rev < _order:
+            return "revocation_order_date cannot precede cancellation_order_date"
+        if _eff is not None and _order is not None and _eff < _order:
+            return "cancellation_effective_date cannot precede the cancellation order date"
+        _job_row = c.execute("SELECT client_id FROM jobs WHERE id=?", (job_id,)).fetchone()
+        _client = c.execute("SELECT cancellation_order_date,cancellation_effective_date,revocation_order_date,"
+                            " cancellation_date,revocation_date FROM clients WHERE id=?",
+                            (_job_row["client_id"],)).fetchone() if _job_row else None
+        for _key, _col in (("cancellation_order_date", "cancellation_order_date"),
+                           ("cancellation_effective_date", "cancellation_effective_date"),
+                           ("revocation_order_date", "revocation_order_date")):
+            if _client and (_client[_col] or "") and data.get(_key) and str(data.get(_key)).strip() != str(_client[_col]).strip():
+                return f"{_key} does not match the client's recorded statutory date"
     return None
 
 
 def _signature_ok(filename, raw):
+    """Compatibility shim: known document types now require genuine parsing
+    (R10 corrective §4), not a magic-prefix check."""
     ext = os.path.splitext(filename)[1].lower()
-    magic = _MAGIC_BY_EXT.get(ext)
-    return magic is None or raw.startswith(magic)
+    if ext in _MAGIC_BY_EXT:
+        return _validate_document_structure(filename, raw)
+    return True
 
 
 def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, content_type, raw, actor, invoice_key="", purpose="", meta=None):
@@ -667,7 +750,10 @@ MIGRATIONS = {
     "clients": [("is_qrmp", "INT DEFAULT 0"), ("whatsapp_opt_in", "INT DEFAULT 0"), ("contact_verified", "INT DEFAULT 0"),
                 ("legal_hold", "INT DEFAULT 0"), ("proceedings_until", "TEXT DEFAULT ''"),
                 ("annual_return_filed_date", "TEXT DEFAULT ''"), ("cancellation_date", "TEXT DEFAULT ''"),
-                ("revocation_date", "TEXT DEFAULT ''"), ("deleted_at", "TEXT DEFAULT ''")],
+                ("revocation_date", "TEXT DEFAULT ''"), ("deleted_at", "TEXT DEFAULT ''"),
+                ("annual_return_due_date", "TEXT DEFAULT ''"), ("proceedings_final_disposal_date", "TEXT DEFAULT ''"),
+                ("cancellation_order_date", "TEXT DEFAULT ''"), ("cancellation_effective_date", "TEXT DEFAULT ''"),
+                ("revocation_order_date", "TEXT DEFAULT ''")],
     "jobs": [("data_hash", "TEXT"), ("attempt_count", "INT DEFAULT 0"), ("last_error", "TEXT")],
     "documents": [("version_no", "INT DEFAULT 1"), ("storage_path", "TEXT DEFAULT ''")],
     "exceptions": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence_ref", "TEXT DEFAULT ''"), ("updated_at", "TEXT"),
@@ -1178,14 +1264,15 @@ def invalidate_approval(c, firm_id, job_id, actor, reason):
     return True
 
 
-def _run_reconciliation(c, firm_id, job_id, actor):
+def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None):
     """Idempotent, resumable: safe to re-run any number of times. Open exceptions
     keep their identity/age/evidence across runs (merge by fingerprint); vanished
     ones are marked cleared, never silently deleted. Writes a versioned run row."""
     if not c.in_transaction:
         c.execute("BEGIN IMMEDIATE")
     job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
-    client = c.execute("SELECT state_code,gstin,annual_return_filed_date,cancellation_date,revocation_date "
+    client = c.execute("SELECT state_code,gstin,is_qrmp,annual_return_filed_date,cancellation_date,revocation_date,"
+                       " cancellation_order_date,cancellation_effective_date,revocation_order_date "
                        "FROM clients WHERE id=?", (job["client_id"],)).fetchone()
 
     def load(source):
@@ -1243,9 +1330,16 @@ def _run_reconciliation(c, firm_id, job_id, actor):
         claim_period=job["period"],
         annual_return_dates=({int((client["annual_return_filed_date"] or "")[:4]) - 1: client["annual_return_filed_date"]}
                              if client["annual_return_filed_date"] else None),
-        cancellation_date=client["cancellation_date"] or None,
-        revocation_date=client["revocation_date"] or None,
-        s16_exception_keys=_ev_sets["s16"], s16_ca_reviewed_keys=_ev_sets["s16"])
+        # Explicit filing/evaluation date: ACTUAL s.39 filing date at record-filing
+        # (threaded in), otherwise the engine derives the INTENDED statutory due
+        # date for this claim period (QRMP-aware via is_qrmp/state). Never period-end.
+        return_filing_date=return_filing_date,
+        is_qrmp=bool(client["is_qrmp"]),
+        cancellation_order_date=(client["cancellation_order_date"] or client["cancellation_date"]) or None,
+        cancellation_effective_date=(client["cancellation_effective_date"] or client["cancellation_order_date"]
+                                     or client["cancellation_date"]) or None,
+        revocation_order_date=(client["revocation_order_date"] or client["revocation_date"]) or None,
+        s16_exception_keys=_ev_sets["s16"])
     data_hash = _data_hash(c, job_id)
 
     c.execute("DELETE FROM recon_results WHERE job_id=?", (job_id,))
@@ -1426,23 +1520,61 @@ def _parse_date_or_none(v):
         return None
 
 
-def statutory_retention_deadline(period, proceedings_until=None, legal_hold=False, doc_max=None):
-    """Section 36 retention (R10 §1): at least 72 months from the annual-return
-    due date (31 Dec following the financial year), extended by proceedings/
-    legal hold and by any document's explicit retention_until (the maximum wins).
-    GST_RETENTION_MONTHS may extend beyond 72 but never shorten the statutory floor."""
+# Annual-return (GSTR-9) DUE dates by financial year (FY start year), including
+# officially notified extensions under s.44(1) first proviso:
+#  FY2017-18 -> 2020-02-07 (Noti. 06/2020-CT 03-02-2020; Group-A states 05-02-2020,
+#               Group-B incl. Maharashtra 07-02-2020 — per-client override available)
+#  FY2018-19 -> 2020-12-31 (Noti. 41/2020-CT as amended by 80/2020-CT 28-10-2020)
+#  FY2019-20 -> 2021-03-31 (Noti. 95/2020-CT as amended by 04/2021-CT 28-02-2021)
+#  FY2020-21 -> 2022-02-28 (CBIC-notified extension; GST Council annual-return flyer)
+# All other FYs: 31 December following the FY (Rule 80). DUE dates are stored
+# separately from ACTUAL filing dates (clients.annual_return_due_date vs
+# clients.annual_return_filed_date); Section 36 runs from the DUE date.
+ANNUAL_RETURN_DUE_DATES = {
+    2017: date(2020, 2, 7),
+    2018: date(2020, 12, 31),
+    2019: date(2021, 3, 31),
+    2020: date(2022, 2, 28),
+}
+
+
+def annual_return_due_date(fy_start, due_override=None):
+    ov = _parse_date_or_none(due_override)
+    if ov:
+        return ov
+    return ANNUAL_RETURN_DUE_DATES.get(int(fy_start), date(int(fy_start) + 1, 12, 31))
+
+
+def _add_months(d, months):
+    """Calendar month addition preserving the day (clamped to month-end only
+    when the target month is shorter, e.g. 31 Jan + 1mo -> 28/29 Feb)."""
+    import calendar as _cal
+    total = d.year * 12 + (d.month - 1) + int(months)
+    y, m0 = divmod(total, 12)
+    m = m0 + 1
+    return date(y, m, min(d.day, _cal.monthrange(y, m)[1]))
+
+
+def statutory_retention_deadline(period, proceedings_final_disposal=None, legal_hold=False,
+                                 doc_max=None, annual_due=None, proceedings_until=None):
+    """Section 36 retention (R10 corrective §3): retain until expiry of 72
+    months from the applicable annual-return DUE date (per-FY table incl.
+    notified extensions, or the client's stored due date) — exact calendar
+    date, never truncated to day 28. Proceedings/investigation proviso: the
+    LATER of the normal deadline and one year after FINAL DISPOSAL (legacy
+    `proceedings_until` is honoured as a disposal-date fallback). Document
+    retention_until extensions and legal holds (indefinite) always win.
+    GST_RETENTION_MONTHS may extend beyond 72 but never shorten the floor."""
     if legal_hold:
         return date(9999, 12, 31)
     y, m = map(int, str(period).split("-")[:2])
     fy_start = y if m >= 4 else y - 1
-    annual_due = date(fy_start + 1, 12, 31)
+    due = annual_return_due_date(fy_start, annual_due)
     months = max(72, int(os.environ.get("GST_RETENTION_MONTHS", "72") or 72))
-    total_m = annual_due.year * 12 + (annual_due.month - 1) + months
-    base = date(total_m // 12, total_m % 12 + 1, 28)
-    cands = [base]
-    _p = _parse_date_or_none(proceedings_until)
-    if _p:
-        cands.append(_p)
+    cands = [_add_months(due, months)]
+    _disp = _parse_date_or_none(proceedings_final_disposal) or _parse_date_or_none(proceedings_until)
+    if _disp:
+        cands.append(_add_months(_disp, 12))
     _d = _parse_date_or_none(doc_max)
     if _d:
         cands.append(_d)
@@ -1466,13 +1598,16 @@ def _job_retention_deadline(c, job):
     client = c.execute("SELECT * FROM clients WHERE id=?", (job["client_id"],)).fetchone()
     return statutory_retention_deadline(
         job["period"],
-        proceedings_until=client["proceedings_until"] if client else None,
+        proceedings_final_disposal=(client["proceedings_final_disposal_date"] or client["proceedings_until"]) if client else None,
         legal_hold=bool(client["legal_hold"]) if client else False,
-        doc_max=_job_doc_max(c, job["id"]))
+        doc_max=_job_doc_max(c, job["id"]),
+        annual_due=client["annual_return_due_date"] if client else None)
 
 
 def _job_deletable(c, job):
-    return _today_ist() >= _job_retention_deadline(c, job)
+    # Deletion is allowed only AFTER the retention deadline has fully expired:
+    # on the deadline date itself the records are still within the 72 months.
+    return _today_ist() > _job_retention_deadline(c, job)
 
 
 def _delete_job_data(c, firm_id, job_id):
@@ -2689,7 +2824,8 @@ class Handler(BaseHTTPRequestHandler):
                             _err = _validate_purpose_meta(c, jid, ikey, purpose, data)
                             if _err:
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
-                            _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date") if data.get(k) is not None}
+                            _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date",
+                                                  "cancellation_order_date", "cancellation_effective_date", "revocation_order_date") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
                                               ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
@@ -2796,7 +2932,8 @@ class Handler(BaseHTTPRequestHandler):
                             _err = _validate_purpose_meta(c, jid, _ikey_exc, purpose, data)
                             if _err:
                                 return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
-                            _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date") if data.get(k) is not None}
+                            _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date",
+                                                  "cancellation_order_date", "cancellation_effective_date", "revocation_order_date") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor,
                                               invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
@@ -3012,24 +3149,50 @@ class Handler(BaseHTTPRequestHandler):
                     if not approval or approval["invalidated_at"]:
                         return self.send_json({"error": "approval snapshot missing/invalidated; re-approval required", "code": "APPROVAL_INVALIDATED"}, 409)
                     _invalid_ev = _invalid_verified_evidence(c, firm, jid)
-                    if _invalid_ev:
-                        # R10 WS1: refresh financial results BEFORE committing the rejection so
-                        # no stale claim-ready summary remains visible - evidence-backed
-                        # resolutions reopen and eligibility amounts are recalculated now.
-                        try:
-                            _run_reconciliation(c, firm, jid, actor)
-                        except Exception as _rex:
-                            c.rollback()
-                            audit(c, firm, jid, actor, "filing_reconciliation_rerun_failed", str(_rex)[:200])
-                            c.commit()
-                            return self.send_json({"error": "reconciliation re-evaluation failed at filing", "detail": str(_rex)[:200]}, 500)
-                        c.execute("UPDATE approvals SET invalidated_at=datetime('now') WHERE id=?", (approval["id"],))
-                        try_transition(c, firm, jid, "awaiting_review", actor, "evidence_invalid_at_filing")
-                        audit(c, firm, jid, actor, "approval_invalidated", f"evidence invalid at filing: {_invalid_ev}")
-                        audit(c, firm, jid, actor, "filing_rejected_evidence_invalid", f"invalid={_invalid_ev}")
+                    # R10 corrective §2: ALWAYS re-evaluate at the ACTUAL filing date
+                    # before committing (CA may supply filing_date; default today IST).
+                    # Approval used the intended due date; a filing after a statutory
+                    # cutoff must drop affected ITC to ₹0, invalidate approval and
+                    # reopen the job — never record the filing on stale amounts.
+                    _filing_date = str(data.get("filing_date") or _today_ist().isoformat())
+                    try:
+                        datetime.strptime(_filing_date, "%Y-%m-%d")
+                    except Exception:
+                        return self.send_json({"error": "filing_date must be YYYY-MM-DD"}, 422)
+                    try:
+                        _snap_summary = json.loads(approval["summary_snapshot"] or "{}")
+                    except Exception:
+                        _snap_summary = {}
+                    try:
+                        _run_reconciliation(c, firm, jid, actor, return_filing_date=_filing_date)
+                    except Exception as _rex:
+                        c.rollback()
+                        audit(c, firm, jid, actor, "filing_reconciliation_rerun_failed", str(_rex)[:200])
                         c.commit()
-                        return self.send_json({"error": "evidence supporting the approved package is missing/altered at filing time; approval invalidated and reconciliation refreshed",
-                                               "code": "EVIDENCE_INVALID_AT_FILING", "invalid_evidence": _invalid_ev}, 409)
+                        return self.send_json({"error": "reconciliation re-evaluation failed at filing", "detail": str(_rex)[:200]}, 500)
+                    _new_srow = c.execute("SELECT summary FROM summaries WHERE job_id=?", (jid,)).fetchone()
+                    try:
+                        _new_summary = json.loads(_new_srow["summary"]) if _new_srow else {}
+                    except Exception:
+                        _new_summary = {}
+                    _cutoff_drift = (_new_summary.get("claim_ready_amount") != _snap_summary.get("claim_ready_amount"))
+                    if _invalid_ev or _cutoff_drift:
+                        c.execute("UPDATE approvals SET invalidated_at=datetime('now') WHERE id=?", (approval["id"],))
+                        try_transition(c, firm, jid, "awaiting_review", actor,
+                                       "evidence_invalid_at_filing" if _invalid_ev else "filing_cutoff_evaluation")
+                        if _invalid_ev:
+                            audit(c, firm, jid, actor, "approval_invalidated", f"evidence invalid at filing: {_invalid_ev}")
+                            audit(c, firm, jid, actor, "filing_rejected_evidence_invalid", f"invalid={_invalid_ev}")
+                            c.commit()
+                            return self.send_json({"error": "evidence supporting the approved package is missing/altered at filing time; approval invalidated and reconciliation refreshed",
+                                                "code": "EVIDENCE_INVALID_AT_FILING", "invalid_evidence": _invalid_ev}, 409)
+                        audit(c, firm, jid, actor, "approval_invalidated",
+                              f"actual filing date {_filing_date} beyond a Section 16 cutoff: claim_ready {_snap_summary.get('claim_ready_amount')} -> {_new_summary.get('claim_ready_amount')}")
+                        audit(c, firm, jid, actor, "filing_rejected_cutoff_passed", f"filing_date={_filing_date}")
+                        c.commit()
+                        return self.send_json({"error": "actual filing date is beyond a Section 16 statutory cutoff for approved ITC; approval invalidated and reconciliation refreshed at the filing date",
+                                                "code": "FILING_DATE_CUTOFF_PASSED", "filing_date": _filing_date,
+                                                "claim_ready_amount": _new_summary.get("claim_ready_amount")}, 409)
                     current_hash = compute_package_hash(c, firm, dict(job))
                     if current_hash != approval["package_hash"]:
                         return self.send_json({"error": "data changed since approval (package hash mismatch); re-approval required",
@@ -3080,36 +3243,37 @@ class Handler(BaseHTTPRequestHandler):
                 audit(c, u["firm_id"], None, email, "password_reset_throttled", f"account={_acct} ip={_ipn}")
                 c.commit()
             else:
-                token = secrets.token_urlsafe(32)
-                expires = (utcnow() + timedelta(minutes=RESET_TOKEN_TTL_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
-                # cap active tokens at 3 per user (supersede the oldest beyond the cap)
-                _active = [r["token_hash"] for r in c.execute(
-                    "SELECT token_hash FROM password_resets WHERE user_id=? AND used_at='' AND expires_at>=datetime('now') ORDER BY created_at DESC", (u["id"],))]
-                for _old in _active[2:]:
-                    c.execute("UPDATE password_resets SET used_at=datetime('now') WHERE token_hash=?", (_old,))
-                c.execute("INSERT INTO password_resets(token_hash,user_id,expires_at,used_at,ip,created_at) VALUES(?,?,?,?,?,datetime('now'))",
-                          (sha256_hex(token), u["id"], expires, "", ip))
-                # outbox cap: at most 3 queued reset mails per address
+                # R10 corrective §5: decide deliverability BEFORE creating any token.
+                # A token is created only when its delivery can be queued in the same
+                # transaction (outbox has capacity AND an encryption key is configured,
+                # or test exposure is on); otherwise no token exists to supersede an
+                # earlier emailed one without being delivered itself (fail closed,
+                # generic response unchanged, attempt audited).
                 _queued = c.execute("SELECT COUNT(*) n FROM communications WHERE to_addr=? AND status='queued' AND subject LIKE '%password reset%'", (email,)).fetchone()["n"]
-                if _queued < 3:
-                    _enc_key = os.environ.get("GST_RESET_ENCRYPTION_KEY", "")
-                    if _enc_key:
-                        try:
-                            from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
-                            _nonce = os.urandom(12)
-                            _ct = _AESGCM(bytes.fromhex(_enc_key)).encrypt(_nonce, token.encode(), b"pwreset")
-                            _body = "Use this single-use reset token within {} minutes (encrypted at rest): ENC1:{}:{}".format(
-                                RESET_TOKEN_TTL_MINUTES, _nonce.hex(), base64.b64encode(_ct).decode())
-                        except Exception:
-                            _body = f"A password reset was requested. Token delivery unavailable (encryption key misconfigured) - contact your administrator."
-                    else:
-                        _body = f"A password reset was requested for this account. Use the secure reset link issued through your firm's configured channel within {RESET_TOKEN_TTL_MINUTES} minutes. (Raw tokens are never stored in the outbox.)"
+                _candidate = secrets.token_urlsafe(32)
+                _enc_body = _encrypt_reset_payload(_candidate)
+                _test_exposed = bool(RESET_TOKEN_EXPOSED_FOR_TESTS)
+                if _queued >= 3 or (_enc_body is None and not _test_exposed):
+                    audit(c, u["firm_id"], None, email, "password_reset_throttled",
+                          f"outbox_capacity={_queued} delivery_configured={_enc_body is not None} (no token created)")
+                    c.commit()
+                else:
+                    token = _candidate
+                    expires = (utcnow() + timedelta(minutes=RESET_TOKEN_TTL_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+                    # cap active tokens at 3 per user (supersede the oldest beyond the cap)
+                    _active = [r["token_hash"] for r in c.execute(
+                        "SELECT token_hash FROM password_resets WHERE user_id=? AND used_at='' AND expires_at>=datetime('now') ORDER BY created_at DESC", (u["id"],))]
+                    for _old in _active[2:]:
+                        c.execute("UPDATE password_resets SET used_at=datetime('now') WHERE token_hash=?", (_old,))
+                    c.execute("INSERT INTO password_resets(token_hash,user_id,expires_at,used_at,ip,created_at) VALUES(?,?,?,?,?,datetime('now'))",
+                              (sha256_hex(token), u["id"], expires, "", ip))
+                    _body = _enc_body or ("A password reset was requested for this account. Use the secure reset link issued through your firm's configured channel within {} minutes. (Raw tokens are never stored in the outbox.)".format(RESET_TOKEN_TTL_MINUTES))
                     c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,created_at)"
                               " VALUES(?,?,?,?,?,?,?,?,?,'out',0,datetime('now'))",
                               (str(uuid.uuid4()), u["firm_id"], "", "email", email, "GST Close Associate password reset",
                                _body, "queued", f"pwreset:{sha256_hex(token)[:16]}"))
-                audit(c, u["firm_id"], None, email, "password_reset_requested", "queued email outbox (token hash only at rest)")
-                c.commit()
+                    audit(c, u["firm_id"], None, email, "password_reset_requested", "queued email outbox (token hash only at rest)")
+                    c.commit()
         resp = {"sent": True, "message": "If an account exists for that email, a reset link has been issued."}
         if token and RESET_TOKEN_EXPOSED_FOR_TESTS:
             resp["reset_token_demo"] = token
@@ -3150,18 +3314,21 @@ class Handler(BaseHTTPRequestHandler):
         claim_token = uuid.uuid4().hex
         c.execute("BEGIN IMMEDIATE")
         cand_ids = [r["id"] for r in c.execute(
-            "SELECT cm.id FROM communications cm JOIN jobs j ON j.id=cm.job_id"
+            "SELECT cm.id FROM communications cm LEFT JOIN jobs j ON j.id=cm.job_id"
             " WHERE cm.firm_id=? AND cm.status IN ('queued','failed') ORDER BY cm.created_at LIMIT ?", (firm, limit))]
         for _cid in cand_ids:
             c.execute("UPDATE communications SET status='processing', claim_token=?, claimed_at=datetime('now') WHERE id=? AND status IN ('queued','failed')",
                       (claim_token, _cid))
         c.commit()
         rows = [dict(r) for r in c.execute(
-            "SELECT cm.*, j.client_id FROM communications cm JOIN jobs j ON j.id=cm.job_id"
+            "SELECT cm.*, j.client_id FROM communications cm LEFT JOIN jobs j ON j.id=cm.job_id"
             " WHERE cm.firm_id=? AND cm.claim_token=? ORDER BY cm.created_at", (firm, claim_token))]
         delivered = accepted = dead = skipped = 0
         for m in rows:
-            if not can_access_client(c, user, m["client_id"]):
+            # Jobless account-security messages (password/MFA reset, job_id='')
+            # are firm-scoped already; the client-access check applies only to
+            # job-bound client communications (R10 corrective §5).
+            if m.get("client_id") and not can_access_client(c, user, m["client_id"]):
                 c.execute("UPDATE communications SET status='queued', claim_token='' WHERE id=?", (m["id"],))
                 c.commit()
                 continue
@@ -3171,8 +3338,30 @@ class Handler(BaseHTTPRequestHandler):
                 c.execute("UPDATE communications SET status='queued', claim_token='', claimed_at='' WHERE id=?", (m["id"],))
                 c.commit()
                 continue
+            _send_body = m["body"]
+            if "ENC1:" in (m["body"] or ""):
+                # Decrypt ONLY in memory, immediately before provider delivery;
+                # the stored outbox body remains ciphertext. Undecryptable or
+                # expired/consumed tokens fail closed: nothing is sent.
+                _tok = _decrypt_reset_token_from_body(m["body"])
+                _pr = c.execute("SELECT * FROM password_resets WHERE token_hash=?",
+                                (sha256_hex(_tok),)).fetchone() if _tok else None
+                if not (_pr and not _pr["used_at"] and _pr["expires_at"] >= utcnow().strftime("%Y-%m-%d %H:%M:%S")):
+                    attempts = (m["attempts"] or 0) + 1
+                    new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
+                    c.execute("UPDATE communications SET status=?, attempts=?, claim_token='',"
+                              " last_error='reset delivery refused: payload undecryptable or token expired/consumed (fail closed, nothing sent)' WHERE id=?",
+                              (new_status, attempts, m["id"]))
+                    audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
+                          "reset payload undecryptable/expired; not dispatched")
+                    if new_status == "dead_letter":
+                        dead += 1
+                    c.commit()
+                    continue
+                _send_body = ("Use this single-use password reset token within "
+                              f"{RESET_TOKEN_TTL_MINUTES} minutes: {_tok}")
             payload = json.dumps({"comm_id": m["id"], "channel": m["channel"], "to": m["to_addr"],
-                                  "subject": m["subject"], "body": m["body"]}).encode()
+                                  "subject": m["subject"], "body": _send_body}).encode()
             sig = hmac.new(PROVIDER_SECRET.encode(), payload, hashlib.sha256).hexdigest()
             req = urllib.request.Request(url, data=payload, method="POST",
                                          headers={"Content-Type": "application/json", "X-Signature": sig,
@@ -3191,7 +3380,8 @@ class Handler(BaseHTTPRequestHandler):
                               (new_comm_status, str(provider_id), m["id"]))
                     audit(c, firm, m["job_id"], actor, f"comm_{new_comm_status}", f"{m['channel']} provider_id={provider_id}")
                     # job may now legitimately wait for the client (accepted by provider)
-                    try_transition(c, firm, m["job_id"], "awaiting_client", "system:comms", "comm_accepted")
+                    if m.get("job_id"):
+                        try_transition(c, firm, m["job_id"], "awaiting_client", "system:comms", "comm_accepted")
                     if new_comm_status == "delivered":
                         delivered += 1
                     else:
@@ -3206,19 +3396,27 @@ class Handler(BaseHTTPRequestHandler):
                 if new_status == "dead_letter":
                     dead += 1
                     # failure-driven escalation: job leaves awaiting_client back to staff attention
-                    try_transition(c, firm, m["job_id"], "exceptions_open", "system:comms", "comm_dead_letter")
-                    audit(c, firm, m["job_id"], "system:comms", "comm_dead_letter_escalated", f"comm={m['id']}")
+                    if m.get("job_id"):
+                        try_transition(c, firm, m["job_id"], "exceptions_open", "system:comms", "comm_dead_letter")
+                        audit(c, firm, m["job_id"], "system:comms", "comm_dead_letter_escalated", f"comm={m['id']}")
             c.commit()
         return self.send_json({"processed": len(rows), "delivered": delivered, "provider_accepted": accepted,
                                "dead_lettered": dead, "skipped_no_provider": skipped})
 
     def _resolve_webhook_secret(self, c, firm_id):
-        """Per-firm credential preferred; global env secret is the legacy fallback
-        only when the firm has no rotated secret of its own (R10 §13)."""
+        """Credential resolution (R10 corrective §6):
+        - Firm row present & active  -> that firm's secret (only credential).
+        - Firm row present & REVOKED -> tombstone: NO credential at all; the
+          global secret must never resurrect a revoked firm.
+        - No firm row (legacy, never migrated) -> global env secret in
+          non-production only; in production there is NO fallback (firms must
+          be migrated to per-firm credentials first)."""
         if firm_id:
-            row = c.execute("SELECT secret_text FROM firm_webhook_secrets WHERE firm_id=? AND revoked_at=''", (firm_id,)).fetchone()
+            row = c.execute("SELECT secret_text, revoked_at FROM firm_webhook_secrets WHERE firm_id=?", (firm_id,)).fetchone()
             if row:
-                return row["secret_text"]
+                return "" if row["revoked_at"] else row["secret_text"]
+        if os.environ.get("GST_ENV") == "production":
+            return ""
         return WEBHOOK_SECRET
 
     def _webhook_signature_ok(self, c, firm_id=""):

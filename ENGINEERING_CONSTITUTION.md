@@ -70,25 +70,46 @@ enforcement is on, and `release_check.py` verifies the live protection rules
 
 ## Article 7 — Statutory retention (Section 36)
 7.1 Records (invoices, evidence, workpapers, imported originals, filing
-substantiation) are retained at least 72 months from the annual-return due
-date for the relevant financial year (31 December following the FY), extended
-to the latest of: any document's explicit `retention_until`, any proceedings
-window, and legal hold (indefinite while held). One central resolver
+substantiation) are retained until expiry of 72 months from the applicable
+annual-return DUE date for the relevant financial year — exact calendar date
+(never truncated), resolved per FY from the notified-due-date table in
+`ANNUAL_RETURN_DUE_DATES` (incl. s.44 extensions: FY2017-18→07-02-2020,
+FY2018-19→31-12-2020, FY2019-20→31-03-2021, FY2020-21→28-02-2022; otherwise
+31 December following the FY, Rule 80) or the client's stored due date.
+DUE dates are stored separately from ACTUAL filing dates. Deletion is allowed
+only AFTER the deadline date has fully expired. 7.2 Proceedings/investigation
+proviso: the LATER of the normal deadline and one year after final disposal
+of the relevant appeal/revision/proceedings/investigation, and any document's
+explicit `retention_until`; legal holds are indefinite. One central resolver
 (`statutory_retention_deadline`) governs scheduled sweeps, manual purges and
-client deletion; no path may override it. 7.2 Where statutory records remain,
+client deletion; no path may override it. Where statutory records remain,
 client deletion archives/soft-deletes the client — it never destroys records.
 7.3 Every permitted deletion is audit-logged; repeat sweeps are idempotent.
 
 ## Article 8 — ITC time limits (Section 16(4)/(5)/(6))
-8.1 Eligibility is evaluated against each invoice's own date: the Section
-16(4) deadline is 30 November following the invoice's financial year or the
-annual-return furnishing date, whichever is earlier
-(`gst_engine.s16_deadline`). 8.2 Time-expired or undated invoices carry the
+8.1 Eligibility is evaluated per invoice against an EXPLICIT return-filing/
+evaluation date: at approval the intended statutory GSTR-3B due date for the
+claim period; at filing the ACTUAL filing date (re-evaluation inside the
+filing transaction). The tax-period end is never used as a filing-date proxy;
+when no evaluation date can be established, eligibility fails closed.
+8.2 Section 16(4) deadline: 30 November following the invoice's financial
+year or the relevant annual-return furnishing date, whichever is earlier
+(`gst_engine.s16_deadline`). Time-expired or undated invoices carry the
 structured `ITC_TIME_LIMIT_REVIEW` blocker and are never silently claim-ready.
-8.3 Historical Section 16(5) relief and Section 16(6) cancellation/revocation
-windows apply only when specifically evidenced AND CA-reviewed per invoice
-(provenance recorded with rule version `GST-RULES-2026.1`); they are never a
-general extension. Missing revocation evidence fails closed.
+8.3 Section 16(5) is a STATUTORY window (FY2017-18, 2018-19, 2019-20, 2020-21
+invoices/debit notes in a s.39 return filed up to 30 Nov 2021) — eligibility
+does not depend on any product evidence document; the CA approval gate at
+filing remains the separate internal control. Provenance (filing-date basis,
+deadline, FY, window applied) is recorded per invoice.
+8.4 Section 16(6) applies only where availment was NOT restricted under
+s.16(4) on the cancellation ORDER date, and the return is filed within
+window (i) the s.16(4) deadline or (ii) within 30 days after the revocation
+ORDER date for the cancellation-to-revocation period — whichever is later.
+Cancellation order date, effective cancellation date, revocation order date
+and filing date are modelled separately; structured invoice-bound
+S16_EXCEPTION evidence (validated order metadata) plus separate CA
+substantive review are required product controls. Missing dates/evidence or
+CA review fails closed. Rule version `GST-RULES-2026.1`.
 
 ## Article 9 — Evidence eligibility is purpose-specific
 9.1 RCM requires `RCM_TAX_PAYMENT` evidence; Import requires BOTH
@@ -96,10 +117,13 @@ general extension. Missing revocation evidence fails closed.
 payment reference, amount, tax-head consistency); ISD requires
 `ISD_DISTRIBUTION` (matching distribution reference). Generic or wrong-purpose
 evidence unlocks none of these; there is no generic fallback in the engine.
-9.2 Every purpose-specific document passes real structural validation for its
-declared type (PDF/PNG/JPEG parsers, not magic-prefix checks), integrity
-verification, and a separate CA substantive-review stage. A hash match proves
-integrity of stored bytes, never authenticity or structure. 9.3 Filing re-runs
+9.2 Every purpose-specific document passes GENUINE parsing/decoding with
+maintained libraries (pypdf strict parsing for PDF; Pillow full decode for
+PNG/JPEG) under explicit resource limits (PDF ≤200 pages; images ≤12000px/side
+and ≤40M pixels; caller file-size caps), integrity verification, and a
+separate CA substantive-review stage. Marker/CRC-only heuristics are never
+sufficient. A hash match proves integrity of stored bytes, never authenticity
+or structure. 9.3 Filing re-runs
 reconciliation inside the serialized transaction and invalid evidence at
 filing invalidates approval and reopens affected resolutions.
 
@@ -112,7 +136,14 @@ sessions and is audited/notified. 10.3 Password reset is rate-limited by
 account and IP, caps active tokens and outbox growth, stores only token
 hashes, never writes raw tokens to outbox/audit/logs, enforces one role-aware
 password policy (CA >= 12 chars) in every password-setting path, and revokes
-all sessions on completion. 10.4 Login performs equivalent KDF work for
+all sessions on completion. 10.3a (R10 corrective) Account-security messages
+(password/MFA reset, jobless) ARE dispatched by the queue (LEFT JOIN — no job
+required); an ENC1 payload is decrypted only in memory immediately before
+delivery over the configured provider connection (plaintext never persisted),
+and undecryptable/expired payloads fail closed with nothing sent. No reset
+token is created unless its delivery can be queued atomically in the same
+transaction (outbox capacity + encryption configured), so a created token can
+never silently supersede an earlier delivered one. 10.4 Login performs equivalent KDF work for
 unknown accounts (dummy hash); passwords use a versioned KDF format
 (`v2$pbkdf2-sha256$<iters>$...`, 600,000 iterations) with legacy verification
 and transparent rehash on successful login.
@@ -135,8 +166,12 @@ numbers are not false-positive targets. 12.2 Inbound webhooks bind tenant
 identity cryptographically: the firm is resolved from the stored job/
 communication (body `firm_id` must agree, never selects), verified with that
 firm's own credential (rotation/revocation via audited admin ceremony), and
-attachments must pass the shared filename policy plus real structural
-validation with server-recomputed size/hash before any workflow effect.
+attachments must pass the shared filename policy plus genuine
+parsing/decoding validation with server-recomputed size/hash before any
+workflow effect. 12.2a Revocation is a TOMBSTONE: a revoked firm's row blocks
+ALL authentication for that firm — the global legacy secret never resurrects
+it; in production there is no global fallback at all (firms migrate to
+per-firm credentials first).
 12.3 Callback deduplication uses an atomic unique claim (provider, tenant,
 event, type) with exact equality — never substring/LIKE matching.
 

@@ -10,10 +10,19 @@ from test_api import Client, CA, STAFF, upload_verified_evidence
 
 MH = "27AAKCS1234A1ZS"
 VERDE = "job-cl-verde-2026-11"
-PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-       b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-       b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-       b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
+def _valid_pdf():
+    """Genuinely valid 1-page PDF generated with pypdf (R10 corrective §4:
+    marker-only handcrafted PDFs no longer pass the parser-based validator)."""
+    import io as _io
+    from pypdf import PdfWriter
+    _w = PdfWriter()
+    _w.add_blank_page(612, 792)
+    _buf = _io.BytesIO()
+    _w.write(_buf)
+    return _buf.getvalue()
+
+
+PDF = _valid_pdf()
 
 
 def _png():
@@ -26,10 +35,13 @@ def _png():
 
 
 def _jpeg():
-    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    sof = b"\xff\xc0" + struct.pack(">H", 8) + bytes([8, 0, 1, 0, 1, 1])
-    sos = b"\xff\xda" + struct.pack(">H", 6) + bytes([1, 1, 0, 0, 63, 0])
-    return b"\xff\xd8" + app0 + sof + sos + b"\x00\xff\xd9"
+    # Genuinely decodable JPEG via Pillow (R10 corrective §4: marker-only
+    # hand-built segment streams do not decode and must not qualify).
+    import io as _io
+    from PIL import Image
+    _buf = _io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(_buf, format="JPEG")
+    return _buf.getvalue()
 
 
 def _row(inv, **kw):

@@ -28,94 +28,208 @@ def _wait_next_window():
 
 
 class TestS16TimeLimitUnit(unittest.TestCase):
-    """§2 Section 16(4)/(5)/(6) - pure engine, hand-derived deadlines."""
+    """§2 (R10 corrective): boundary matrix for s.16(4)/(5)/(6).
 
-    def _row(self, inv, date):
+    Statute (CGST Act s.16, Finance (No.2) Act 2024 s.118):
+    - 16(4): no ITC after 30 Nov following the invoice FY or furnishing of the
+      relevant annual return, whichever is earlier.
+    - 16(5): FY2017-18/2018-19/2019-20/2020-21 invoices/debit notes in a s.39
+      return FILED UP TO 30 Nov 2021 (statutory; no evidence doc required).
+    - 16(6): availment not restricted under 16(4) on the cancellation ORDER
+      date; then filing (i) by the 16(4) deadline or (ii) for the
+      cancellation-to-revocation period within 30 days of the revocation
+      ORDER date — whichever is later; evidenced + CA-reviewed required.
+    The evaluation date is the ACTUAL return filing date supplied; all filing
+    dates below are explicit, never derived from the tax-period end.
+    """
+
+    def _row(self, inv, date, **kw):
         r = {"invoice_no": inv, "supplier_gstin": MH, "supplier_name": "S",
              "taxable": "10000.00", "cgst": "900.00", "sgst": "900.00", "igst": "0.00",
              "total": "11800.00", "gst_rate": "18", "place_of_supply": "27",
              "ims_status": "accepted", "itc_category": "available"}
         if date is not None:
             r["date"] = date
+        r.update(kw)
         return r
 
-    def _run(self, inv_date, claim_period, inv="S16-1", **kw):
-        b = self._row(inv, inv_date)
-        results, excs, summary = e.reconcile([b], [dict(b)], "27", claim_period=claim_period, **kw)
+    def _run(self, inv_date, filing_date, inv="S16-1", books_kw=None, portal=True, **kw):
+        b = self._row(inv, inv_date, **(books_kw or {}))
+        results, excs, summary = e.reconcile(
+            [b], [dict(b)] if portal else [], "27",
+            return_filing_date=filing_date, **kw)
         return results[0], excs, summary
 
-    def test_inside_normal_deadline_claim_ready(self):
-        # FY2026-27 invoice 2026-04-10: s.16(4) deadline 2027-11-30; claim Nov 2026 is inside.
-        res, excs, s = self._run("2026-04-10", "2026-11")
+    # -- 16(4) ordinary ---------------------------------------------------
+    def test_inside_16_4_deadline_claim_ready(self):
+        # FY2026-27 invoice 2026-04-10: deadline 2027-11-30; filed 2026-11-20 inside.
+        res, _, s = self._run("2026-04-10", "2026-11-20")
         self.assertEqual(s["claim_ready_amount"], "1800.00")
-        self.assertNotIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
+        self.assertEqual(res["eligibility"]["s16"]["filing_date_basis"], "actual_return_filing_date")
+        self.assertEqual(res["eligibility"]["s16"]["s16_4_deadline"], "2027-11-30")
 
-    def test_outside_deadline_blocked_zero(self):
-        # Invoice 2022-04-02 (FY2022-23): deadline 2023-11-30; claim Nov 2026 is years late.
-        res, excs, s = self._run("2022-04-02", "2026-11")
+    def test_outside_16_4_deadline_blocked_zero(self):
+        res, _, s = self._run("2022-04-02", "2026-11-20")
         self.assertEqual(s["claim_ready_amount"], "0.00")
         self.assertIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
-        self.assertTrue(any(x["type"] == "ITC_TIME_LIMIT_REVIEW" for x in excs))
 
-    def test_annual_return_before_normal_deadline_shortens(self):
-        # FY2025-26: normal deadline 2026-11-30, but annual return furnished 2026-09-30
-        # is earlier -> deadline 2026-09-30. September claim in time; October claim late.
+    def test_filing_date_not_period_end_late_filing_blocked(self):
+        # Same invoice + claim period, but the RETURN is actually filed after the
+        # 30-Nov cutoff: blocked even though the tax period itself is November.
+        res, _, s = self._run("2025-06-10", "2026-12-05", claim_period="2026-11")
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        self.assertIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
+        # filed exactly on the deadline -> eligible
+        _, _, s2 = self._run("2025-06-10", "2026-11-30", claim_period="2026-11")
+        self.assertEqual(s2["claim_ready_amount"], "1800.00")
+
+    def test_annual_return_furnished_earlier_shortens_deadline(self):
+        # FY2025-26: normal 2026-11-30; annual return furnished 2026-09-30 -> deadline 2026-09-30.
         kw = {"annual_return_dates": {2025: "2026-09-30"}}
-        _, _, s_in = self._run("2026-01-15", "2026-09", **kw)
+        _, _, s_in = self._run("2026-01-15", "2026-09-30", **kw)
         self.assertEqual(s_in["claim_ready_amount"], "1800.00")
-        res, _, s_out = self._run("2026-01-15", "2026-10", **kw)
+        res, _, s_out = self._run("2026-01-15", "2026-10-01", **kw)
         self.assertEqual(s_out["claim_ready_amount"], "0.00")
         self.assertIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
-        deadline, fy = e.s16_deadline("2026-01-15", {2025: "2026-09-30"})
-        self.assertEqual((str(deadline), fy), ("2026-09-30", 2025))
 
-    def test_fy2025_26_after_30_nov_2026(self):
-        res, _, s = self._run("2026-02-10", "2026-12")
+    def test_missing_invoice_date_fails_closed(self):
+        res, _, s = self._run(None, "2026-11-20")
         self.assertEqual(s["claim_ready_amount"], "0.00")
         self.assertIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
 
-    def test_missing_date_fails_closed(self):
-        res, _, s = self._run(None, "2026-11")
+    def test_unavailable_or_unparseable_filing_date_fails_closed(self):
+        # Explicit but unparseable filing date -> fail closed (basis recorded).
+        res, _, s = self._run("2026-04-10", "not-a-date", claim_period="2026-11")
         self.assertEqual(s["claim_ready_amount"], "0.00")
-        self.assertIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
-
-    def test_s16_5_historical_relief_window(self):
-        # FY2017-18 invoice: normal deadline 2018-11-30. Historical relief window
-        # (notifications): claim by 2021-09-30 only when evidenced + CA-reviewed.
-        b = self._row("S16-5", "2017-06-15")
-        key = e.match_key(b)
-        kw = {"s16_exception_keys": {key}, "s16_ca_reviewed_keys": {key}}
-        res, _, s = self._run("2017-06-15", "2021-09", inv="S16-5", **kw)
-        self.assertEqual(s["claim_ready_amount"], "1800.00")
-        self.assertTrue(res["eligibility"].get("s16_exception_applied"))
-        # same claim without evidenced exception -> blocked
-        _, _, s2 = self._run("2017-06-15", "2021-09", inv="S16-5")
+        self.assertEqual(res["eligibility"]["s16"]["filing_date_basis"], "unavailable_fail_closed")
+        # No filing date and no claim period and undated books -> unavailable.
+        b = self._row("S16-X", None)
+        res2, _, s2 = e.reconcile([b], [dict(b)], "27")
         self.assertEqual(s2["claim_ready_amount"], "0.00")
-        # after the relief window closes, evidence no longer rescues it under 16(5)
-        _, _, s3 = self._run("2017-06-15", "2021-10", inv="S16-5", **kw)
-        self.assertEqual(s3["claim_ready_amount"], "0.00")
 
-    def test_s16_6_cancellation_revocation(self):
-        # Cancelled before invoice, revoked before claim period, evidenced+CA-reviewed -> eligible.
-        b = self._row("S16-6", "2022-04-02")
-        key = e.match_key(b)
-        base = {"cancellation_date": "2022-03-01", "revocation_date": "2026-05-01",
-                "s16_exception_keys": {key}, "s16_ca_reviewed_keys": {key}}
-        res, _, s = self._run("2022-04-02", "2026-11", inv="S16-6", **base)
+    def test_intended_due_date_basis_when_no_actual_date(self):
+        # No actual filing date: intended statutory due date (monthly 20th next
+        # month) is the explicit basis — recorded in provenance, not period-end.
+        b = self._row("S16-I", "2026-04-10")
+        res, _, s = e.reconcile([b], [dict(b)], "27", claim_period="2026-11")
+        self.assertEqual(res[0]["eligibility"]["s16"]["filing_date"], "2026-12-20")
+        self.assertEqual(res[0]["eligibility"]["s16"]["filing_date_basis"], "intended_statutory_due_date")
         self.assertEqual(s["claim_ready_amount"], "1800.00")
-        self.assertTrue(res["eligibility"].get("s16_exception_applied"))
-        # missing revocation evidence -> fail closed
-        kw = dict(base); kw["revocation_date"] = None
-        _, _, s2 = self._run("2022-04-02", "2026-11", inv="S16-6", **kw)
+
+    # -- 16(5) statutory window -------------------------------------------
+    def test_s16_5_all_four_fys_file_by_2021_11_30_no_evidence_needed(self):
+        # One invoice per covered FY, each beyond its 16(4) deadline, claimed in
+        # a return filed 2021-11-30 (inclusive boundary). NO s16_exception_keys:
+        # 16(5) is statutory eligibility, not evidence-dependent.
+        # FY mapping (Apr-Mar): 2017-09-10->FY17-18, 2019-02-10->FY18-19,
+        # 2020-02-10->FY19-20, 2021-03-15->FY20-21.
+        cases = [("2020-02-10", 2019), ("2019-02-10", 2018), ("2017-09-10", 2017), ("2021-03-15", 2020)]
+        for inv_date, fy in cases:
+            res, _, s = self._run(inv_date, "2021-11-30", inv=f"S16-5-{fy}")
+            self.assertEqual(s["claim_ready_amount"], "1800.00", (inv_date, fy))
+            if fy == 2020:
+                # FY2020-21's ordinary 16(4) deadline IS 2021-11-30: eligible
+                # ordinarily, exception not needed (and not claimed).
+                self.assertNotEqual(res["eligibility"]["s16"].get("exception_applied"), "s16_5_statutory_window")
+            else:
+                self.assertEqual(res["eligibility"]["s16"].get("exception_applied"), "s16_5_statutory_window")
+
+    def test_s16_5_boundary_1_december_2021_blocked(self):
+        # Inclusive cutoff is 30 Nov 2021; filed 01 Dec 2021 -> outside 16(5).
+        for inv_date in ("2017-09-10", "2019-02-10", "2020-06-15", "2021-03-15"):
+            res, _, s = self._run(inv_date, "2021-12-01")
+            self.assertEqual(s["claim_ready_amount"], "0.00", inv_date)
+            self.assertIn("ITC_TIME_LIMIT_REVIEW", res["eligibility"]["blockers"])
+
+    def test_s16_5_uncovered_fy_blocked(self):
+        # FY2021-22 is not a 16(5) year: filed 2021-11-30 is beyond its 16(4)
+        # deadline only if... FY21-22 deadline is 2022-11-30, so use a later filing.
+        _, _, s = self._run("2022-05-10", "2023-12-05")
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        # FY2016-17 (pre-GST tail) also uncovered historically:
+        _, _, s2 = self._run("2017-02-10", "2021-11-30")
         self.assertEqual(s2["claim_ready_amount"], "0.00")
-        # revocation after the claim period -> not yet eligible
-        kw = dict(base); kw["revocation_date"] = "2026-12-15"
-        _, _, s3 = self._run("2022-04-02", "2026-11", inv="S16-6", **kw)
-        self.assertEqual(s3["claim_ready_amount"], "0.00")
-        # cancellation after invoice date does not engage 16(6)
-        kw = dict(base); kw["cancellation_date"] = "2022-05-01"
-        _, _, s4 = self._run("2022-04-02", "2026-11", inv="S16-6", **kw)
-        self.assertEqual(s4["claim_ready_amount"], "0.00")
+
+    def test_s16_5_with_annual_return_deadline_still_statutory(self):
+        # Even where the annual return was furnished early (16(4) deadline pulled
+        # forward), a 16(5)-year return filed by 2021-11-30 remains eligible.
+        kw = {"annual_return_dates": {2019: "2020-12-31"}}
+        res, _, s = self._run("2020-02-10", "2021-11-30", **kw)
+        self.assertEqual(s["claim_ready_amount"], "1800.00")
+
+    # -- 16(6) cancellation/revocation --------------------------------------
+    def _s16_6_kw(self, inv_date, **over):
+        b = self._row("S16-6", inv_date)
+        key = e.match_key(b)
+        kw = {"cancellation_order_date": "2023-10-05", "cancellation_effective_date": "2023-10-05",
+              "revocation_order_date": "2024-02-10", "s16_exception_keys": {key}}
+        kw.update(over)
+        return kw
+
+    def test_s16_6_revocation_window_30_days_boundary(self):
+        # Invoice FY2022-23 (2022-06-15): 16(4) deadline 2023-11-30. Cancellation
+        # order 2023-10-05 (availment NOT restricted then: order <= deadline).
+        # Revoked 2024-02-10 -> window (ii) ends 2024-03-11 (30 days after order).
+        # Filed within window (2024-03-11, inclusive) with evidenced+CA-reviewed
+        # S16_EXCEPTION key -> eligible via 16(6)(ii).
+        kw = self._s16_6_kw("2022-06-15")
+        res, _, s = self._run("2022-06-15", "2024-03-11", inv="S16-6", claim_period="2024-02", **kw)
+        self.assertEqual(s["claim_ready_amount"], "1800.00")
+        self.assertEqual(res["eligibility"]["s16"].get("exception_applied"), "s16_6_revocation_window")
+        self.assertTrue(res["eligibility"]["s16"]["not_restricted_on_cancellation_order_date"])
+        # 31st day after revocation order -> outside window (ii), past 16(4) too.
+        _, _, s2 = self._run("2022-06-15", "2024-03-12", inv="S16-6", claim_period="2024-02", **kw)
+        self.assertEqual(s2["claim_ready_amount"], "0.00")
+
+    def test_s16_6_order_after_deadline_not_restricted_fails(self):
+        # Cancellation ORDER 2023-12-15 is AFTER the 16(4) deadline 2023-11-30:
+        # availment WAS restricted on the order date -> 16(6) unavailable even
+        # with evidence and a timely revocation-window filing.
+        kw = self._s16_6_kw("2022-06-15", cancellation_order_date="2023-12-15",
+                            cancellation_effective_date="2023-12-15", revocation_order_date="2024-02-10")
+        res, _, s = self._run("2022-06-15", "2024-03-01", inv="S16-6", claim_period="2024-02", **kw)
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        self.assertFalse(res["eligibility"]["s16"]["not_restricted_on_cancellation_order_date"])
+
+    def test_s16_6_missing_evidence_or_review_blocked(self):
+        # Statutory dates satisfied but NO evidenced/CA-reviewed exception key.
+        kw = self._s16_6_kw("2022-06-15", s16_exception_keys=set())
+        _, _, s = self._run("2022-06-15", "2024-03-11", inv="S16-6", claim_period="2024-02", **kw)
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        # Missing revocation order date -> window (ii) cannot be established.
+        kw2 = self._s16_6_kw("2022-06-15", revocation_order_date=None)
+        _, _, s2 = self._run("2022-06-15", "2024-03-11", inv="S16-6", claim_period="2024-02", **kw2)
+        self.assertEqual(s2["claim_ready_amount"], "0.00")
+
+    def test_s16_6_ordinary_window_still_available(self):
+        # Window (i): filed by the ordinary 16(4) deadline is eligible without
+        # needing window (ii) (here: no revocation dates at all, filed in time).
+        res, _, s = self._run("2022-06-15", "2023-11-30")
+        self.assertEqual(s["claim_ready_amount"], "1800.00")
+
+    # -- channel coverage: import + ISD -------------------------------------
+    def test_s16_gate_applies_to_import_and_isd_paths(self):
+        # Expired import invoice with both purpose docs verified: still ₹0 (16(4)).
+        imp = self._row("IMP-16", "2022-06-15", import_flag="Y", supplier_gstin="",
+                        igst="1800.00", cgst="0.00", sgst="0.00", place_of_supply="27",
+                        boe_no="BOE-16", import_igst_ref="CH-16")
+        key = e.match_key(imp)
+        _, _, s = e.reconcile([imp], [], "27", return_filing_date="2026-11-20",
+                              import_boe_keys={key}, import_igst_keys={key})
+        self.assertEqual(s["claim_ready_amount"], "0.00")
+        # ISD expired likewise ₹0 despite verified distribution evidence.
+        isd = self._row("ISD-16", "2022-06-15", isd_flag="Y", isd_document_ref="ISDREF-16")
+        ikey = e.match_key(isd)
+        _, _, s2 = e.reconcile([isd], [dict(isd)], "27", return_filing_date="2026-11-20",
+                               isd_verified_keys={ikey})
+        self.assertEqual(s2["claim_ready_amount"], "0.00")
+        # 16(5)-eligible ISD invoice filed by 2021-11-30 with verified evidence -> claim-ready.
+        isd2 = self._row("ISD-16B", "2020-02-10", isd_flag="Y", isd_document_ref="ISDREF-16B")
+        ikey2 = e.match_key(isd2)
+        res3, _, s3 = e.reconcile([isd2], [dict(isd2)], "27", return_filing_date="2021-11-30",
+                                  isd_verified_keys={ikey2})
+        self.assertEqual(s3["claim_ready_amount"], "1800.00")
+        self.assertEqual(res3[0]["eligibility"]["s16"].get("exception_applied"), "s16_5_statutory_window")
 
 
 class TestPiiRedactionUnit(unittest.TestCase):
@@ -569,7 +683,8 @@ class TestR10DirectivesAPI(unittest.TestCase):
         code, data = deliver("cb:EV-rot-2", firm_secret); self.assertEqual(code, 200, data)
         # secret value never written to audit detail
         self.assertEqual(self._exists("SELECT COUNT(*) n FROM audit_log WHERE detail LIKE ?", (f"%{firm_secret[:12]}%",)), 0)
-        # revoke -> per-firm credential gone, global fallback applies again
+        # revoke -> TOMBSTONE (R10 corrective §6): neither the revoked credential
+        # nor the global secret may authenticate this firm afterwards.
         _wait_next_window()
         for _attempt in range(3):
             code, data = self.ca.call("POST", "/api/admin/webhook-secret",
@@ -578,8 +693,10 @@ class TestR10DirectivesAPI(unittest.TestCase):
                 break
             _wait_next_window()
         self.assertEqual(code, 200, data)
-        code, data = deliver("cb:EV-revoked-1", "global-secret")
-        self.assertEqual(code, 200, data)
+        code, _ = deliver("cb:EV-revoked-2", firm_secret)
+        self.assertIn(code, (401, 503))
+        code, _ = deliver("cb:EV-revoked-1", "global-secret")
+        self.assertIn(code, (401, 503))
 
     # -- §15 audit chain v2 + checkpoint isolation --------------------------
     def test_l_audit_chain_v2_and_firm_checkpoint_counts(self):

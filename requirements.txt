@@ -1,3 +1,8 @@
 # Server core: Python 3.10+ stdlib only.
 # Optional, only for AES-256-GCM encrypted backups (backup.py --passphrase/--key-file):
 cryptography>=42
+# Evidence document validation (R10 corrective §4): genuine PDF parsing and
+# image decoding. The server fails closed (purpose-specific evidence rejected)
+# if these are unavailable - see _validate_document_structure in server.py.
+pypdf>=6.0,<7
+Pillow>=10.0,<13

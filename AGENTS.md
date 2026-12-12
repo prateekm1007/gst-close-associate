@@ -52,35 +52,48 @@ production gates and supply-chain pinning.
 10. **No scope creep.** No TDS/ITR/other professions until the Phase 7 gate
     (authorised CA data, 50 workflows, 2 cycles, paid pilot) passes.
 11. **Statutory retention is absolute (Section 36).** One resolver keeps records
-    >=72 months from the annual-return due date, extended by document
-    `retention_until`, proceedings and legal holds. Sweeps, purges and client
-    deletion all honour it; protected clients are archived/soft-deleted, never
-    destroyed. Manual purge never overrides retention.
-12. **Section 16(4) time limits are per-invoice.** Deadline = 30 Nov following
-    the invoice FY or annual-return date, whichever earlier. Expired/undated
-    invoices get `ITC_TIME_LIMIT_REVIEW`, never silent claim-ready. 16(5)
-    historical relief / 16(6) cancellation-revocation apply only when
-    evidenced + CA-reviewed per invoice with recorded provenance.
+    until expiry of 72 months from the applicable annual-return DUE date
+    (per-FY notified table incl. extensions, stored separately from actual
+    filing dates; exact calendar date, deletion only after expiry), extended
+    by the later of proceedings-final-disposal + 1 year, document
+    `retention_until`, and legal holds. Sweeps, purges and client deletion all
+    honour it; protected clients are archived/soft-deleted, never destroyed.
+12. **Section 16 time limits are per-invoice against an explicit filing date.**
+    16(4) deadline = 30 Nov following the invoice FY or annual-return
+    furnishing date, whichever earlier; evaluated at the intended due date
+    (approval) and ACTUAL filing date (filing re-evaluation), never period-end;
+    unavailable date fails closed. 16(5) is statutory (FY17-18..20-21, return
+    filed ≤30-Nov-2021, no evidence doc required). 16(6) needs the s.16(4)
+    non-restriction on the cancellation ORDER date + either filing window
+    (16(4) deadline or 30 days after revocation ORDER), with structured
+    S16_EXCEPTION evidence + CA substantive review. Expired/undated invoices
+    get `ITC_TIME_LIMIT_REVIEW`, never silent claim-ready.
 13. **Purpose-specific evidence only.** RCM/Import-BoE/Import-IGST/ISD each
     need their own bound, structurally valid (real PDF/PNG/JPEG parser),
     integrity-verified, CA-substantively-reviewed documents. Generic evidence
     unlocks nothing; no engine fallback. Filing re-runs reconciliation.
 14. **Filenames & downloads are header-safe.** One shared policy rejects
-    CR/LF/NUL/controls/separators on every upload/webhook path, preserves
-    Unicode, and downloads use RFC 6266 `filename*` + ASCII fallback +
-    `nosniff` + allowlisted content types. Never interpolate raw filenames.
+    CR/LF/NUL/C0+C1/DEL/Unicode format controls (incl. bidi overrides) and
+    separators on every upload/webhook path, preserves legitimate Unicode,
+    and downloads use RFC 6266 `filename*` + ASCII fallback + `nosniff` +
+    allowlisted content types. Never interpolate raw filenames.
 15. **Account ceremonies need step-up.** MFA reset (own: current TOTP/recovery;
     another CA's: + distinct second CA + reason + notification + session
     revocation + re-enrolment), destructive previews/bulk deletion, and
     webhook-secret rotation all require fresh step-up. Password change revokes
     other sessions; password reset is rate-limited, token-capped, hash-only at
-    rest, role-aware policy (CA >=12), single-use, session-revoking. Login does
+    rest, role-aware policy (CA >=12), single-use, session-revoking, and its
+    (jobless) delivery actually dispatches: ENC1 payloads decrypt only in
+    memory at dispatch, undecryptable/expired fail closed, and no token is
+    created unless delivery can be queued atomically. Login does
     dummy-KDF work for unknown accounts; stored hashes are versioned
     `v2$pbkdf2-sha256$600k` with legacy verify + rehash-on-login.
 16. **PII never reaches providers raw.** Field-aware + pattern redaction for
     PAN/Aadhaar/IFSC/bank accounts/Indian mobiles/emails/GSTINs before any AI
     call; only counts of redactions are recorded. Webhook tenant identity is
-    bound to the stored job/communication and that firm's own credential;
+    bound to the stored job/communication and that firm's own credential
+    (revocation is a tombstone — global secret never resurrects a revoked firm,
+    and no global fallback exists in production);
     callback dedupe is an atomic exact-equality claim, never `LIKE`.
 17. **Supply chain pinned.** GitHub Actions pinned to commit SHAs; Dependabot
     watches actions + pip weekly; pip-audit runs in CI.

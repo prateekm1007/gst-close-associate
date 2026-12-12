@@ -343,17 +343,56 @@ def s16_deadline(invoice_date_str, annual_return_dates=None):
     return deadline, fy_start
 
 
-# Section 16(5) historical relief window (documented in notifications for
-# FY2017-18 invoices): claim permitted up to 2021-09-30 when evidenced+CA-reviewed.
-S16_5_RELIEF_CLAIM_BY = date(2021, 9, 30)
+# Section 16(5) (CGST Act, inserted by Finance (No.2) Act 2024 s.118 w.e.f.
+# 01-07-2017): notwithstanding s.16(4), ITC on invoices/debit notes pertaining
+# to FY2017-18, 2018-19, 2019-20 or 2020-21 may be taken in any s.39 return
+# FILED UP TO 30 November 2021. This is a statutory eligibility rule: it does
+# not depend on any product evidence document (the CA approval gate at filing
+# remains the internal control, recorded separately).
+S16_5_FYS = {2017, 2018, 2019, 2020}
+S16_5_CLAIM_BY = date(2021, 11, 30)
+
+
+def _add_days(d, n):
+    from datetime import timedelta as _td
+    return d + _td(days=n)
+
+
+def s16_evaluation_date(return_filing_date=None, claim_period=None, books=None,
+                        is_qrmp=False, buyer_state=""):
+    """Explicit return-filing/evaluation date for the s.16 time-limit test.
+
+    Priority: (1) the ACTUAL s.39 return filing date when supplied (filing-time
+    re-evaluation); (2) the INTENDED statutory GSTR-3B due date for the claim
+    period (monthly 20th of next month; QRMP quarter-end 22nd/24th by state) —
+    an explicit modelled filing date, never the tax-period end; (3) fail
+    closed (None, basis='unavailable_fail_closed') when neither exists or the
+    supplied date is unparseable. Returns (date_or_None, basis)."""
+    if return_filing_date:
+        d = _parse_invoice_date(return_filing_date)
+        return (d, "actual_return_filing_date") if d else (None, "unavailable_fail_closed")
+    period = str(claim_period or "")[:7] or None
+    if not period and books:
+        months = [str(r.get("date") or "")[:7] for r in books if str(r.get("date") or "")[:4].isdigit()]
+        period = max(months) if months else None
+    if period:
+        try:
+            due = filing_schedule(period, is_qrmp, buyer_state)["gstr3b_due"]
+            d = _parse_invoice_date(due)
+            if d:
+                return d, "intended_statutory_due_date"
+        except Exception:
+            pass
+    return None, "unavailable_fail_closed"
 
 
 def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLERANCE,
               prior_period_keys=None, prior_book_keys=None, prior_claimed_keys=None,
               prior_portal_keys=None, verified_evidence_keys=None, resolved_blockers=None,
               rcm_verified_keys=None, import_boe_keys=None, import_igst_keys=None, isd_verified_keys=None,
-              claim_period=None, annual_return_dates=None, cancellation_date=None,
-              revocation_date=None, s16_exception_keys=None, s16_ca_reviewed_keys=None):
+              claim_period=None, annual_return_dates=None, return_filing_date=None, is_qrmp=False,
+              cancellation_order_date=None, cancellation_effective_date=None, revocation_order_date=None,
+              s16_exception_keys=None):
     """Returns (results, exceptions, summary). Pure & deterministic, order-independent.
     prior_claimed_keys: match_key()s whose ITC was already claimed+approved/filed in
     an earlier period (hard duplicate). prior_book_keys: earlier-period book entries
@@ -361,20 +400,18 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     block (a portal appearance is not a claim). verified_evidence_keys: match_keys
     with server-verified evidence documents bound (import/ISD verified amounts)."""
     tol = D(tolerance)
-    # Section 16(4) claim date context: end of the claim (job) period; derived from
-    # the latest invoice month when the caller does not supply claim_period.
-    _claim_date = None
-    if claim_period:
-        _cy, _cm = map(int, str(claim_period).split("-")[:2])
-        import calendar as _cal
-        _claim_date = date(_cy, _cm, _cal.monthrange(_cy, _cm)[1])
-    else:
-        _months = [str(r.get("date") or "")[:7] for r in books if str(r.get("date") or "")[:4].isdigit()]
-        if _months:
-            _cs = max(_months)
-            _cy, _cm = int(_cs[:4]), int(_cs[5:7])
-            import calendar as _cal
-            _claim_date = date(_cy, _cm, _cal.monthrange(_cy, _cm)[1])
+    # Section 16 time-limit evaluation date (R10 corrective §2): explicit actual
+    # filing date if supplied, else the intended statutory GSTR-3B due date for
+    # the claim period, else fail closed. The tax-period END is never used.
+    _claim_date, _filing_basis = s16_evaluation_date(
+        return_filing_date, claim_period, books, is_qrmp=is_qrmp, buyer_state=buyer_state)
+    _claim_period_start = None
+    _cp = str(claim_period or "")[:7]
+    if _cp and len(_cp) == 7 and _cp[4] == "-":
+        try:
+            _claim_period_start = date(int(_cp[:4]), int(_cp[5:7]), 1)
+        except Exception:
+            _claim_period_start = None
     prior_claimed_keys = set(prior_claimed_keys or set()) | set(prior_period_keys or set())
     prior_book_keys = set(prior_book_keys or set())
     prior_portal_keys = set(prior_portal_keys or set())  # informational only - never a blocker
@@ -581,33 +618,70 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 status = "CROSS_PERIOD_REPEAT"
             buckets["duplicate"] += abs(s_tax)
 
-        # Section 16(4) time limit (R10 WS2) - evaluated per invoice date, not job period
+        # Section 16(4)/(5)/(6) time limit (R10 corrective §2) - evaluated per
+        # invoice against the explicit return-filing/evaluation date:
+        #  16(4): filing on/before 30 Nov following the invoice FY, or the
+        #         relevant annual return furnishing date, whichever is earlier.
+        #  16(5): FY2017-18..2020-21 invoices/debit notes in a s.39 return filed
+        #         up to 2021-11-30 (statutory; no evidence document required).
+        #  16(6): availment not restricted under 16(4) on the cancellation ORDER
+        #         date, and filing within (i) the 16(4) deadline or (ii) 30 days
+        #         after the revocation ORDER date for the cancellation-to-
+        #         revocation period return — whichever is later; evidenced +
+        #         CA-reviewed S16_EXCEPTION key required (product control).
         _s16_exc_applied = False
+        _s16_prov = {"filing_date_basis": _filing_basis,
+                     "filing_date": _claim_date.isoformat() if _claim_date else None}
         _ideadline, _fy = s16_deadline(b.get("date"), annual_return_dates)
+        if _ideadline is not None:
+            _s16_prov["s16_4_deadline"] = _ideadline.isoformat()
+            _s16_prov["invoice_fy_start"] = _fy
         if _ideadline is None:
             blk("ITC_TIME_LIMIT_REVIEW")
             exc("ITC_TIME_LIMIT_REVIEW", "high", b,
                 "Invoice date is missing/unparseable; Section 16(4) time-limit eligibility cannot be established.",
-                "CA to record a valid invoice date; time-expired ITC requires evidenced Section 16(5)/(6) evaluation.", "ca", True,
+                "CA to record a valid invoice date; time-expired ITC requires Section 16(5)/(6) evaluation.", "ca", True,
                 f"books:{b.get('invoice_no')} date={b.get('date','MISSING')} rule={RULE_SET_VERSION} s16(4)")
-        elif _claim_date is not None and _claim_date > _ideadline:
-            _invd = _parse_invoice_date(b.get("date"))
+        elif _claim_date is None:
+            blk("ITC_TIME_LIMIT_REVIEW")
+            exc("ITC_TIME_LIMIT_REVIEW", "high", b,
+                "No return filing/evaluation date is available; Section 16(4) eligibility fails closed rather than assuming the tax-period end is the filing date.",
+                "CA to supply the actual/intended GSTR-3B filing date for this claim.", "ca", True,
+                f"books:{b.get('invoice_no')} deadline={_ideadline.isoformat()} fy={_fy} filing_date=UNAVAILABLE rule={RULE_SET_VERSION} s16(4)")
+        elif _claim_date > _ideadline:
             _ok16 = False
-            if key in (s16_exception_keys or set()) and key in (s16_ca_reviewed_keys or set()):
-                if _fy == 2017 and _claim_date <= S16_5_RELIEF_CLAIM_BY:
-                    _ok16 = True  # Section 16(5) historical relief window
-                else:
-                    _cx = _parse_invoice_date(cancellation_date); _rv = _parse_invoice_date(revocation_date)
-                    if _cx and _rv and _invd and _cx <= _invd and _rv <= _claim_date:
-                        _ok16 = True  # Section 16(6) cancellation/revocation window
+            _mode16 = None
+            if _fy in S16_5_FYS and _claim_date <= S16_5_CLAIM_BY:
+                _ok16 = True
+                _mode16 = "s16_5_statutory_window"
+            else:
+                _ord = _parse_invoice_date(cancellation_order_date)
+                _eff = _parse_invoice_date(cancellation_effective_date) or _ord
+                _rev = _parse_invoice_date(revocation_order_date)
+                _not_restricted = bool(_ord and _ord <= _ideadline)
+                _w_ii_end = _add_days(_rev, 30) if _rev else None
+                _in_w_ii = bool(_rev and _eff and _claim_date <= _w_ii_end and _eff <= _claim_date
+                                and (_claim_period_start is None or (_claim_period_start <= _rev and _rev <= _add_days(_claim_period_start, 400))))
+                _s16_prov.update({
+                    "cancellation_order_date": _ord.isoformat() if _ord else None,
+                    "cancellation_effective_date": _eff.isoformat() if _eff else None,
+                    "revocation_order_date": _rev.isoformat() if _rev else None,
+                    "not_restricted_on_cancellation_order_date": _not_restricted,
+                    "revocation_window_end": _w_ii_end.isoformat() if _w_ii_end else None,
+                    "s16_exception_evidenced_and_ca_reviewed": key in (s16_exception_keys or set()),
+                })
+                if _not_restricted and _in_w_ii and key in (s16_exception_keys or set()):
+                    _ok16 = True
+                    _mode16 = "s16_6_revocation_window"
             if _ok16:
                 _s16_exc_applied = True
+                _s16_prov["exception_applied"] = _mode16
             else:
                 blk("ITC_TIME_LIMIT_REVIEW")
                 exc("ITC_TIME_LIMIT_REVIEW", "high", b,
-                    f"Invoice dated {b.get('date')} (FY {_fy}-{str(_fy+1)[2:]}) is beyond the Section 16(4) deadline {_ideadline.isoformat()} for claim period {_claim_date.isoformat()}; no evidenced 16(5)/16(6) exception applies.",
-                    "CA to evaluate Section 16(5)/(6) relief with evidence; do not claim silently.", "ca", True,
-                    f"books:{b.get('invoice_no')} deadline={_ideadline.isoformat()} fy={_fy} rule={RULE_SET_VERSION} s16(4)")
+                    f"Invoice dated {b.get('date')} (FY {_fy}-{str(_fy+1)[2:]}) is beyond the Section 16(4) deadline {_ideadline.isoformat()} for the return filing/evaluation date {_claim_date.isoformat()} (basis={_filing_basis}); neither the Section 16(5) window (FY2017-18..2020-21, filed up to 2021-11-30) nor an evidenced Section 16(6) cancellation/revocation window applies.",
+                    "CA to evaluate Section 16(5)/(6) relief on the statutory dates with evidence; do not claim silently.", "ca", True,
+                    f"books:{b.get('invoice_no')} deadline={_ideadline.isoformat()} fy={_fy} filing_date={_claim_date.isoformat()} basis={_filing_basis} rule={RULE_SET_VERSION} s16(4)/(5)/(6)")
 
         for code, reason in verrors:
             blk(code)
@@ -671,6 +745,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
                 f"books:{b.get('invoice_no')} import")
             _dec, _ready = _eligibility_decision(row_blockers, key, "import", s_tax, _imp_verified, (b.get("invoice_no") or "").strip())
+            _dec["s16"] = _s16_prov
             if _s16_exc_applied: _dec["s16_exception_applied"] = True
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _imp_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
@@ -704,6 +779,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             buckets["isd_verified"] += _isd_verified
             buckets["isd_itc"] += s_tax
             _dec, _ready = _eligibility_decision(row_blockers, key, "isd", s_tax, _isd_verified, (b.get("invoice_no") or "").strip())
+            _dec["s16"] = _s16_prov
             if _s16_exc_applied: _dec["s16_exception_applied"] = True
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _isd_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
@@ -855,6 +931,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
 
         _dec, _ready = _eligibility_decision(row_blockers, key, "rcm" if truthy(b.get("rcm_flag")) else "normal",
                                              row_potential, row_verified, (b.get("invoice_no") or "").strip())
+        _dec["s16"] = _s16_prov
         if _s16_exc_applied: _dec["s16_exception_applied"] = True
         layer_totals["potential"] += row_potential
         layer_totals["evidence_verified"] += row_verified

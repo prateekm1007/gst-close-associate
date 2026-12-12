@@ -5,7 +5,7 @@ import base64, os, sys, tempfile, threading, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import server
-from test_api import Client, CA, STAFF
+from test_api import Client, CA, STAFF, valid_pdf_bytes
 
 VERDE = "job-cl-verde-2026-11"
 IMPORT_BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,import_flag,boe_no,import_igst_ref\n"
@@ -51,10 +51,7 @@ class TestEligibilityServer(unittest.TestCase):
         self.assertEqual(d["summary"]["claim_ready_amount"], "0.00")
         # purpose-bound BoE + IGST payment documents, integrity-verified and CA-substantively reviewed.
         # IGST doc now also carries payment_date + igst-only tax_split (R10 metadata completeness).
-        _pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-                b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-                b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-                b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
+        _pdf = valid_pdf_bytes()
         for purpose, extra in (("IMPORT_BOE", {"boe_no": "BOE-9"}),
                                ("IMPORT_IGST_PAYMENT", {"amount": 18000, "challan_ref": "12345678901234",
                                                         "payment_date": "2026-11-20",
