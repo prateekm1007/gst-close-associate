@@ -41,15 +41,22 @@ def _snapshot_bytes(db_path):
     # R8 WS8: snapshots route through the configured temp dir (the same dir the
     # deployment checker attests), with a unique private name per backup.
     tmp = os.path.join(app_config.resolve_temp_dir(), f"gst-snapshot-{uuid.uuid4().hex}.tmp")
+    src = dst = None
     try:
         src = sqlite3.connect(db_path)
         dst = sqlite3.connect(tmp)
         with dst:
             src.backup(dst)
-        dst.close(); src.close()
         with open(tmp, "rb") as _f:
             return _f.read()
     finally:
+        # R9 WS9: both connections close on EVERY path (success, backup failure, read failure)
+        for _c in (dst, src):
+            try:
+                if _c is not None:
+                    _c.close()
+            except Exception:
+                pass
         # R4: plaintext temp snapshot must never survive an interrupted backup
         try:
             os.remove(tmp)
@@ -95,10 +102,15 @@ def do_backup(args):
         manifest.update({"file": os.path.basename(dest), "encrypted": False,
                          "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
                          "warning": "PLAINTEXT backup - do not store without volume encryption"})
-    open(dest, "wb").write(payload)
+    _tmp_dest = dest + f".tmp-{uuid.uuid4().hex}"
+    with open(_tmp_dest, "wb") as _f:
+        _f.write(payload)
+    os.replace(_tmp_dest, dest)  # atomic publish: no partial backup visible
     mpath = dest + ".manifest.json"
-    with open(mpath, "w") as f:
+    _tmp_m = mpath + f".tmp-{uuid.uuid4().hex}"
+    with open(_tmp_m, "w") as f:
         json.dump(manifest, f, indent=2)
+    os.replace(_tmp_m, mpath)
     print(f"backup: {dest} encrypted={manifest['encrypted']} sha256={manifest['sha256'][:16]}...")
     print(f"manifest: {mpath}")
     if manifest["encrypted"]:
@@ -119,7 +131,17 @@ def do_decrypt(args):
         data = _aesgcm()(key).decrypt(nonce, ct, MAGIC)
     except Exception:
         raise SystemExit("decryption FAILED (wrong key or corrupted backup) - no output written")
-    open(args.out, "wb").write(data)
+    _tmp_out = args.out + f".tmp-{uuid.uuid4().hex}"
+    try:
+        with open(_tmp_out, "wb") as _f:
+            _f.write(data)
+        os.replace(_tmp_out, args.out)
+    except Exception:
+        try:
+            os.remove(_tmp_out)
+        except Exception:
+            pass
+        raise
     print(f"decrypted: {args.out} ({len(data)} bytes sha256={hashlib.sha256(data).hexdigest()[:16]}...)")
 
 

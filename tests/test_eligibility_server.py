@@ -24,6 +24,7 @@ class TestEligibilityServer(unittest.TestCase):
         threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
         cls.ca = Client(cls.port); cls.ca.login(*CA)
         cls.staff = Client(cls.port); cls.staff.login(*STAFF)
+        cls.ca2 = Client(cls.port); cls.ca2.login("ca2@sharmaca.in", "SharmaCA2@123")
 
     @classmethod
     def tearDownClass(cls):
@@ -37,14 +38,31 @@ class TestEligibilityServer(unittest.TestCase):
         self.assertEqual(d["summary"]["claim_ready_amount"], "0.00")
         self.assertEqual(d["summary"]["itc_at_risk"], "18000.00")  # unsupported stays at risk
         exc = next(e for e in d["exceptions"] if e["type"] == "IMPORT_EVIDENCE_UNVERIFIED" and e["status"] == "open")
-        # upload BoE evidence (staff) + verify (CA, different user)
+        # R9 WS2: a generic verified attachment must NOT unlock import eligibility
         code, up = self.staff.call("POST", f"/api/jobs/{VERDE}/exceptions/{exc['id']}/upload-evidence",
-                                   {"filename": "boe.pdf", "content_type": "application/pdf",
-                                    "content_base64": base64.b64encode(b"%PDF-fake-boe-bytes").decode()})
+                                   {"filename": "note.txt", "content_type": "text/plain",
+                                    "content_base64": base64.b64encode(b"generic correspondence").decode()})
         self.assertEqual(code, 201, up)
         code, _ = self.ca.call("POST", f"/api/jobs/{VERDE}/exceptions/{exc['id']}/verify-evidence",
                                {"evidence_id": up["evidence_id"]})
         self.assertEqual(code, 200)
+        self.ca.call("POST", f"/api/jobs/{VERDE}/run-reconciliation", {})
+        _, d = self.ca.call("GET", f"/api/jobs/{VERDE}")
+        self.assertEqual(d["summary"]["claim_ready_amount"], "0.00")
+        # purpose-bound BoE + IGST payment documents, integrity-verified and CA-substantively reviewed
+        for purpose, extra in (("IMPORT_BOE", {"boe_no": "BOE-9"}),
+                               ("IMPORT_IGST_PAYMENT", {"amount": 18000, "challan_ref": "12345678901234"})):
+            code, up = self.staff.call("POST", f"/api/jobs/{VERDE}/exceptions/{exc['id']}/upload-evidence",
+                                       {"filename": "doc.pdf", "content_type": "application/pdf",
+                                        "content_base64": base64.b64encode(b"%PDF-import-doc-bytes-0123456789").decode(),
+                                        "purpose": purpose, **extra})
+            self.assertEqual(code, 201, up)
+            code, _ = self.ca.call("POST", f"/api/jobs/{VERDE}/exceptions/{exc['id']}/verify-evidence",
+                                   {"evidence_id": up["evidence_id"]})
+            self.assertEqual(code, 200)
+            code, _ = self.ca2.call("POST", f"/api/jobs/{VERDE}/evidence/{up['evidence_id']}/substantive-verify",
+                                    {"attestation": "I reviewed this document against invoice IMP-9 and the books BoE/IGST entries in detail"})
+            self.assertEqual(code, 200)
         code, _ = self.ca.call("POST", f"/api/jobs/{VERDE}/run-reconciliation", {})
         self.assertEqual(code, 200)
         _, d = self.ca.call("GET", f"/api/jobs/{VERDE}")

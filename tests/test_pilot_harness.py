@@ -27,6 +27,18 @@ class TestPilotMetrics(unittest.TestCase):
         self.assertFalse(report["phase7_complete"])
         self.assertEqual(report["aggregate"]["workflow_completion_rate"], 1.0)
         self.assertEqual(len(report["scenarios"]), 3)
+        # R9 WS9: no proxy-derived reviewer fields anywhere; measured fields present and separate
+        self.assertIsNone(report["estimated_time_saved"])
+        for s in report["scenarios"]:
+            self.assertNotIn("reviewer_minutes", s)
+            self.assertIn("audit_gap_proxy_minutes", s)
+            self.assertIn("measured_staff_active_seconds", s)
+            self.assertIn("measured_ca_review_seconds", s)
+        self.assertNotIn("minutes", report["totals"])
+        self.assertIn("audit_gap_proxy_minutes", report["totals"])
+        # measured CA time aggregate is derived from explicit timing, not the proxy:
+        _ca_secs = sum(s["measured_ca_review_seconds"] for s in report["scenarios"])
+        self.assertAlmostEqual(report["aggregate"]["measured_ca_review_seconds_total"], _ca_secs, places=6)
 
 
 if __name__ == "__main__":

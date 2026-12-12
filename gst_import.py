@@ -49,7 +49,9 @@ class QuarantineError(ValueError):
 # One schema-drift policy for every format (R8 WS4): financially material
 # concepts that must never be silently discarded when unmapped.
 MATERIAL_TOKENS = ("tax", "amount", "value", "gstin", "itc", "credit", "blocked",
-                   "assessable", "igst", "cgst", "sgst", "cess")
+                   "assessable", "igst", "cgst", "sgst", "cess",
+                   "revers", "liabil", "eligib", "payment", "classif", "challan",
+                   "boe", "isd", "rcm", "tds", "withhold", "exempt", "composition")
 
 
 def material_unknowns(names):

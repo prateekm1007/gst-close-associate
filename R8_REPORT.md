@@ -1,5 +1,7 @@
 # R8 Report — Evidence integrity at financial-use time, substantive RCM review, parser/config correctness
 
+> **Errata (appended in R9, history below unrewritten):** §1 base SHA should read R7 final `275cf1bb54fb55b6531b9ffeabb24b3481a62aeb` (not R6 `76d182a…`); R8 final SHA was `23423c6f96a17ed8ae56262a40f0d3c7ccec9ae7` with CI runs r8 `48990883130` / main `48990886802` (123 tests × 3.10/3.11/3.12, Ruff + pip-audit passed). §11 changed-files list included R7-inherited files; crash-recovery coverage described there was not demonstrated by R8-added tests (proven in R9). See `R9_REPORT.md` §2 and `R7_ERRATA.md`.
+
 ## 1. Exact base and final SHAs
 - Base: `76d182a68d82e75cc8e52893c0e381bc60245f1d` (verified `main` HEAD via `ls-remote` before branching — main had not advanced beyond R6; clean tree; branch `r8` from that SHA).
 - Final: HEAD of `r8` at delivery; `main` fast-forwarded after CI green (R1–R7 ancestry preserved, no force-push/rewrite).

@@ -318,7 +318,7 @@ def filing_schedule(period, is_qrmp=False, state_code=""):
 def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLERANCE,
               prior_period_keys=None, prior_book_keys=None, prior_claimed_keys=None,
               prior_portal_keys=None, verified_evidence_keys=None, resolved_blockers=None,
-              rcm_verified_keys=None):
+              rcm_verified_keys=None, import_boe_keys=None, import_igst_keys=None, isd_verified_keys=None):
     """Returns (results, exceptions, summary). Pure & deterministic, order-independent.
     prior_claimed_keys: match_key()s whose ITC was already claimed+approved/filed in
     an earlier period (hard duplicate). prior_book_keys: earlier-period book entries
@@ -335,6 +335,13 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     # normalised key must never authorise a different raw invoice.
     resolved_blockers = set(resolved_blockers or set())
     rcm_verified_keys = set(rcm_verified_keys or set())
+    # R9 WS2: purpose-specific sets. Legacy verified_evidence_keys is honoured only
+    # as a fallback for both import requirements when purpose sets are not supplied
+    # by the caller (direct engine tests); the server always passes purpose sets.
+    _legacy_vk = set(verified_evidence_keys or set())
+    import_boe_keys = set(import_boe_keys or set()) or _legacy_vk
+    import_igst_keys = set(import_igst_keys or set()) or _legacy_vk
+    isd_verified_keys = set(isd_verified_keys or set()) or _legacy_vk
     books = aggregate_line_rows(list(books))
     portal = aggregate_line_rows(list(portal))
     portal_by_key = {}
@@ -569,12 +576,14 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 blk("IMPORT_EVIDENCE_MISSING")
                 if status == "IMPORT_ITC":
                     status = "IMPORT_EVIDENCE_MISSING"
-            elif key not in verified_evidence_keys:
-                # R4: typed references are reported amounts, not verified evidence.
+            elif key not in import_boe_keys or key not in import_igst_keys:
+                # R9 WS2: BOTH the BoE and the IGST payment document are required,
+                # purpose-bound and verified. Neither alone is sufficient.
+                _missing = ("BoE" if key not in import_boe_keys else "") + (" + IGST payment" if key not in import_igst_keys else "")
                 exc("IMPORT_EVIDENCE_UNVERIFIED", "high", b,
-                    f"Import {b.get('invoice_no')}: BoE/IGST references are reported but no verified supporting document is bound; amount stays in ITC at risk.",
-                    "Upload BoE + challan documents and get them verified before claim.", "ca", True,
-                    f"books:{b.get('invoice_no')} boe={b.get('boe_no')} verified_evidence:absent")
+                    f"Import {b.get('invoice_no')}: verified purpose-specific evidence missing ({_missing.strip()}); typed references are reported amounts, not proof. Amount stays in ITC at risk.",
+                    "Upload BoE and IGST payment documents bound to this invoice and get them verified before claim.", "ca", True,
+                    f"books:{b.get('invoice_no')} boe={b.get('boe_no')} boe_verified={key in import_boe_keys} igst_verified={key in import_igst_keys}")
                 blk("IMPORT_EVIDENCE_UNVERIFIED")
                 if status == "IMPORT_ITC":
                     status = "IMPORT_UNVERIFIED"
@@ -605,10 +614,10 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 blk("ISD_EVIDENCE_MISSING")
                 if status == "ISD_ITC":
                     status = "ISD_EVIDENCE_MISSING"
-            elif key not in verified_evidence_keys:
+            elif key not in isd_verified_keys:
                 exc("ISD_EVIDENCE_UNVERIFIED", "high", b,
-                    f"ISD invoice {b.get('invoice_no')}: reference reported but no verified supporting document is bound; amount stays in ITC at risk.",
-                    "Upload ISD distribution document for verification before claim.", "ca", True,
+                    f"ISD invoice {b.get('invoice_no')}: reference reported but no verified ISD distribution document is bound; amount stays in ITC at risk.",
+                    "Upload the ISD distribution document for verification before claim.", "ca", True,
                     f"books:{b.get('invoice_no')} isd_ref={b.get('isd_document_ref')} verified_evidence:absent")
                 blk("ISD_EVIDENCE_UNVERIFIED")
                 if status == "ISD_ITC":

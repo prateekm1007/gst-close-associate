@@ -105,5 +105,43 @@ class TestBackupR5(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout)
 
 
+    def test_write_failures_cleanup_temps(self):
+        import backup as backup_mod
+        # backup write failure: --out parent is an existing FILE -> makedirs/write fails, no dest/tmp leftovers
+        blocker = os.path.join(self.tmp, "blocker-file")
+        with open(blocker, "w") as f:
+            f.write("x")
+        r = self._cli("--out", os.path.join(blocker, "sub"), "--key-file", self.key)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(blocker, "sub")))
+        # decrypt output path is a directory -> fails cleanly, no staged tmp left beside it
+        enc = [f for f in os.listdir(os.path.join(self.tmp, "backups")) if f.endswith(".db.enc")][0]
+        out_dir = os.path.join(self.tmp, "decrypt-out-dir"); os.makedirs(out_dir, exist_ok=True)
+        r = self._cli("--decrypt", os.path.join(self.tmp, "backups", enc), "--out", out_dir, "--key-file", self.key)
+        self.assertNotEqual(r.returncode, 0)
+        leftovers = [f for f in os.listdir(self.tmp) if ".tmp-" in f]
+        self.assertEqual(leftovers, [])
+
+    def test_env_backup_dir_and_temp_dir_without_overrides(self):
+        import app_config
+        custom_out = os.path.join(self.tmp, "env-backups")
+        custom_tmp = os.path.join(self.tmp, "env-temp"); os.makedirs(custom_tmp, exist_ok=True)
+        old = {k: os.environ.get(k) for k in ("GST_BACKUP_DIR", "GST_TEMP_DIR")}
+        os.environ["GST_BACKUP_DIR"] = custom_out
+        os.environ["GST_TEMP_DIR"] = custom_tmp
+        try:
+            self.assertEqual(app_config.resolve_backup_dir(), os.path.realpath(custom_out))
+            self.assertEqual(app_config.resolve_temp_dir(), os.path.realpath(custom_tmp))
+            r = self._cli("--key-file", self.key)  # no --out: shared resolver must land it in GST_BACKUP_DIR
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertTrue(any(f.endswith(".db.enc") for f in os.listdir(custom_out)))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
 if __name__ == "__main__":
     unittest.main()

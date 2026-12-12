@@ -132,11 +132,15 @@ class TestR8Evidence(unittest.TestCase):
                                    "supplier_gstin": MH, "invoice_no": "RCM-9", "doc_type": "INV"})
         self.assertEqual(code, 422)
         # valid upload (staff) -> integrity verify by CA -> still NOT claim-ready
+        _pdf = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
+                b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
+                b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
+                b"trailer<</Root 1 0 R>>\n%%EOF\n")
         code, up = self.staff.call("POST", f"/api/jobs/{job}/evidence/upload",
                                    {"filename": "challan.pdf", "content_type": "application/pdf",
-                                    "content_base64": base64.b64encode(b"%PDF-real-challan-bytes").decode(),
+                                    "content_base64": base64.b64encode(_pdf).decode(),
                                     "purpose": "RCM_TAX_PAYMENT", "tax_period": "2026-11", "payment_date": "2026-11-20",
-                                    "challan_ref": "CHALLAN-2026-001", "amount": 1800,
+                                    "challan_ref": "12345678901234", "amount": 1800,
                                     "tax_split": {"cgst": 900, "sgst": 900, "igst": 0, "cess": 0},
                                     "supplier_gstin": MH, "invoice_no": "RCM-9", "doc_type": "INV"})
         self.assertEqual(code, 201, up)
@@ -158,6 +162,32 @@ class TestR8Evidence(unittest.TestCase):
         self.ca.call("POST", f"/api/jobs/{job}/run-reconciliation", {})
         _, d = self.ca.call("GET", f"/api/jobs/{job}")
         self.assertEqual(d["summary"]["claim_ready_amount"], "1800.00")
+
+
+    def test_collision_wrong_gstin_and_doctype_candidates_rejected(self):
+        job = self._new_job("Collision Group Co", "27AABCG3344N1Z")
+        MH = "27AAKCS1234A1ZS"; DL = "07AAECM5678B2ZF"
+        hdr = "invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,doc_type\n"
+        books = (hdr +
+                 f"SI-1,2026-11-01,{MH},MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,27,INV\n"
+                 f"SI1,2026-11-01,{MH},MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,27,INV\n"
+                 f"SI 1,2026-11-01,{DL},DL Supplier,10000.00,0.00,0.00,1800.00,11800.00,18,27,INV\n"
+                 f"SI 1,2026-11-01,{MH},MH Supplier,10000.00,900.00,900.00,0.00,11800.00,18,27,CN\n")
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/upload", {"kind": "books", "filename": "b.csv", "content_text": books})
+        self.assertEqual(code, 200, data)
+        _, d = self.ca.call("GET", f"/api/jobs/{job}")
+        exc = next(e for e in d["exceptions"] if e["type"] == "INVOICE_NORM_COLLISION" and e["status"] == "open")
+        self.assertEqual(exc["supplier_gstin"], MH)
+        # "SI 1" exists in the job (DL supplier INV row + MH CN row) but is NOT in the MH/INV group
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/resolve-exception/{exc['id']}",
+                                  {"note": "try wrong group", "resolved_raw_invoice": "SI 1"})
+        self.assertEqual(code, 422, data)
+        self.assertEqual(data.get("code"), "RAW_INVOICE_NOT_IN_COLLISION_GROUP")
+        # a raw invoice that does not exist at all is likewise rejected for group reasons
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/resolve-exception/{exc['id']}",
+                                  {"note": "try absent", "resolved_raw_invoice": "ZZ-9"})
+        self.assertEqual(code, 422, data)
+        self.assertEqual(data.get("code"), "RAW_INVOICE_NOT_IN_COLLISION_GROUP")
 
 
 if __name__ == "__main__":

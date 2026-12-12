@@ -74,9 +74,9 @@ class TestRCMVerifiedEvidenceAPI(unittest.TestCase):
         # staff uploads payment evidence bound to the invoice; CA verifies (four-eyes)
         code, up = self.staff.call("POST", f"/api/jobs/{job_verde}/evidence/upload",
                                    {"filename": "challan.pdf", "content_type": "application/pdf",
-                                    "content_base64": base64.b64encode(b"%PDF-challan").decode(),
+                                    "content_base64": base64.b64encode(b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n").decode(),
                                     "purpose": "RCM_TAX_PAYMENT", "tax_period": "2026-12",
-                                    "payment_date": "2026-12-10", "challan_ref": "CHALLAN-2026-009", "amount": 1800,
+                                    "payment_date": "2026-12-10", "challan_ref": "12345678901235", "amount": 1800,
                                     "tax_split": {"cgst": 900, "sgst": 900, "igst": 0, "cess": 0},
                                     "supplier_gstin": "29AAKCB9012C3ZR", "invoice_no": "RCM-9", "doc_type": "INV"})
         self.assertEqual(code, 201, up)

@@ -137,6 +137,15 @@ def check_permission(user, action, exc=None):
     return True
 
 
+def _current_evidence_sha(doc):
+    """Fresh hash of the stored bytes right now (approval snapshot binding, R9 WS1)."""
+    try:
+        with open(os.path.join(DATA_DIR, doc["storage_path"]), "rb") as _f:
+            return hashlib.sha256(_f.read()).hexdigest()
+    except Exception:
+        return "MISSING"
+
+
 def _evidence_doc_valid(c, doc):
     """Central evidence integrity check (R8 WS2): exists, readable, current
     SHA-256 equals stored hash. Used at financial-use time, not just verify time."""
@@ -149,11 +158,15 @@ def _evidence_doc_valid(c, doc):
         return False
 
 
+PURPOSE_SPECIFIC = {"RCM_TAX_PAYMENT", "IMPORT_BOE", "IMPORT_IGST_PAYMENT", "ISD_DISTRIBUTION"}
+
+
 def _verified_evidence_sets(c, firm_id, job_id):
-    """Resolve currently-valid verified evidence for a job (R8 WS2):
-    returns (verified_keys, rcm_verified_keys) rehashing every candidate file.
-    Tampered/missing/unverified/wrongly-bound docs contribute nothing."""
-    verified, rcm = set(), set()
+    """Central evidence resolver (R8/R9): rehashes every candidate file NOW and
+    partitions by purpose. Purpose-specific eligibility (RCM/import/ISD) requires
+    integrity verification PLUS recorded CA substantive review for that exact
+    purpose bound to the exact invoice. Generic evidence never enters those sets."""
+    sets = {"generic": set(), "rcm": set(), "import_boe": set(), "import_igst": set(), "isd": set()}
     for doc in c.execute("SELECT * FROM evidence_documents WHERE job_id=? AND firm_id=? AND verified_at!=''", (job_id, firm_id)):
         if not _evidence_doc_valid(c, doc):
             continue
@@ -167,11 +180,35 @@ def _verified_evidence_sets(c, firm_id, job_id):
             parts = doc["invoice_key"].split("|")
             if len(parts) == 3:
                 key = (parts[0], parts[1], parts[2])
-        if key:
-            verified.add(key)
-            if doc["purpose"] == "RCM_TAX_PAYMENT" and doc["substantive_verified_at"]:
-                rcm.add(key)
-    return verified, rcm
+        if not key:
+            continue
+        purpose = doc["purpose"] or ""
+        if purpose == "":
+            sets["generic"].add(key)
+        elif purpose == "RCM_TAX_PAYMENT" and doc["substantive_verified_at"]:
+            sets["rcm"].add(key)
+        elif purpose == "IMPORT_BOE" and doc["substantive_verified_at"]:
+            sets["import_boe"].add(key)
+        elif purpose == "IMPORT_IGST_PAYMENT" and doc["substantive_verified_at"]:
+            sets["import_igst"].add(key)
+        elif purpose == "ISD_DISTRIBUTION" and doc["substantive_verified_at"]:
+            sets["isd"].add(key)
+    return sets
+
+
+def _invalid_verified_evidence(c, firm_id, job_id):
+    """Docs recorded as verified whose bytes no longer validate (tampered/missing),
+    plus evidence-backed resolutions whose document died. Used at approval/filing."""
+    invalid = []
+    for doc in c.execute("SELECT * FROM evidence_documents WHERE job_id=? AND firm_id=? AND verified_at!=''", (job_id, firm_id)):
+        if not _evidence_doc_valid(c, doc):
+            invalid.append(doc["id"])
+    for ex in c.execute("SELECT * FROM exceptions WHERE job_id=? AND status='resolved' AND evidence_id!=''", (job_id,)):
+        doc = c.execute("SELECT * FROM evidence_documents WHERE id=? AND firm_id=? AND job_id=?",
+                        (ex["evidence_id"], firm_id, job_id)).fetchone()
+        if not doc or not _evidence_doc_valid(c, doc):
+            invalid.append(f"exception:{ex['id']}")
+    return invalid
 
 
 def _validate_rcm_payment_meta(c, job_id, ikey, data):
@@ -190,8 +227,10 @@ def _validate_rcm_payment_meta(c, job_id, ikey, data):
     except Exception:
         return None, "payment_date must be a valid YYYY-MM-DD date"
     challan = str(data.get("challan_ref") or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9\-/]{5,29}", challan or ""):
-        return None, "challan_ref must be a plausible CIN/receipt reference (6-30 chars, alphanumerics, '-' or '/')"
+    # R9 WS3: strict CIN/CPIN shape (14-18 digit CIN, or CPIN + 14-16 digits) -
+    # a plausible-looking string is not a structured reference.
+    if not re.fullmatch(r"(\d{14,18}|CPIN\d{14,16})", challan or "", re.IGNORECASE):
+        return None, "challan_ref must be a CIN (14-18 digits) or CPIN reference"
     try:
         amount = D(data.get("amount"))
     except Exception:
@@ -232,6 +271,53 @@ def _read_bytes(path):
 
 
 _MAGIC_BY_EXT = {".pdf": b"%PDF-", ".png": b"\x89PNG", ".jpg": b"\xff\xd8", ".jpeg": b"\xff\xd8"}
+
+
+def _validate_pdf_structure(raw):
+    """Structural PDF check (R9 WS3): header + EOF marker + object structure.
+    A prefix-only payload (e.g. b'%PDF-challan') is NOT a valid PDF."""
+    if not raw or len(raw) < 100:
+        return False
+    if not re.match(rb"%PDF-\d\.\d", raw[:8]):
+        return False
+    if b"%%EOF" not in raw[-2048:]:
+        return False
+    if b"obj" not in raw[:8192]:
+        return False
+    return True
+
+
+def _validate_purpose_meta(c, job_id, ikey, purpose, data):
+    """Purpose-specific metadata binding (R9 WS2). Returns error string or None."""
+    inv = None
+    for r in c.execute("SELECT * FROM invoices WHERE job_id=? AND source='books'", (job_id,)):
+        if gst_engine.match_key({k: r[k] for k in r.keys()}) == ikey:
+            inv = r
+            break
+    if inv is None:
+        return "invoice not found in this job's books"
+    if purpose == "IMPORT_BOE":
+        boe = str(data.get("boe_no") or "").strip()
+        if not boe:
+            return "boe_no metadata required for IMPORT_BOE evidence"
+        if (inv["boe_no"] or "").strip() and boe != inv["boe_no"].strip():
+            return "boe_no does not match the invoice's bill of entry"
+    elif purpose == "IMPORT_IGST_PAYMENT":
+        try:
+            amount = D(data.get("amount"))
+        except Exception:
+            return "amount (IGST paid) required and must be numeric"
+        if amount <= 0 or abs(amount - abs(D(inv["igst"] or 0))) > D("1.00"):
+            return "amount must equal the invoice IGST amount (tolerance Rs 1)"
+        if not str(data.get("challan_ref") or "").strip():
+            return "challan_ref required for IGST payment evidence"
+    elif purpose == "ISD_DISTRIBUTION":
+        ref = str(data.get("document_ref") or "").strip()
+        if not ref:
+            return "document_ref required for ISD distribution evidence"
+        if (inv["isd_document_ref"] or "").strip() and ref != inv["isd_document_ref"].strip():
+            return "document_ref does not match the invoice ISD reference"
+    return None
 
 
 def _signature_ok(filename, raw):
@@ -722,7 +808,8 @@ def sweep_orphan_imports(c):
             if not os.path.isfile(full):
                 continue
             doc_id = fn.rsplit(".", 1)[0]
-            doc = c.execute("SELECT * FROM documents WHERE storage_path LIKE ?", (f"%/{doc_id}.%",)).fetchone()
+            doc = next((r for r in c.execute("SELECT * FROM documents WHERE storage_path!=''")
+                        if doc_id in (r["storage_path"] or "")), None)
             if doc:
                 final_full = os.path.join(DATA_DIR, doc["storage_path"])
                 try:
@@ -879,8 +966,8 @@ def build_package_core(c, firm_id, job):
         "results": [(r["source"], r["status"], r["invoice_no"], r["supplier_gstin"], r["taxable"], r["tax"]) for r in detail["results"]],
         "exceptions": [(e["fingerprint"], e["status"]) for e in detail["exceptions"]],
         "documents": [(d["filename"], d["kind"], d.get("version_no")) for d in detail["documents"]],
-        "evidence_documents": [(d["id"], d["sha256"], bool(d["verified_at"])) for d in
-                               c.execute("SELECT id,sha256,verified_at FROM evidence_documents WHERE job_id=? ORDER BY id", (job["id"],))],
+        "evidence_documents": [(d["id"], _current_evidence_sha(d), bool(d["verified_at"])) for d in
+                               c.execute("SELECT id,sha256,verified_at,storage_path FROM evidence_documents WHERE job_id=? ORDER BY id", (job["id"],))],
         "data_hash": job.get("data_hash"),
     }
 
@@ -930,7 +1017,8 @@ def _run_reconciliation(c, firm_id, job_id, actor):
             prior_portal.add(k)
     # R8 WS2: ONE central resolver rehashes every candidate file at financial-use
     # time. Tampered/missing/unverified/wrongly-bound evidence contributes nothing.
-    verified_keys, rcm_verified_keys = _verified_evidence_sets(c, firm_id, job_id)
+    _ev_sets = _verified_evidence_sets(c, firm_id, job_id)
+    verified_keys = _ev_sets["generic"]
     # Evidence-backed resolutions are revalidated too: if their evidence died
     # (tampered/deleted/unverified), the exception REOPENS and its blocker returns.
     # Interpretive resolutions without documentary evidence (e.g. collision) stay
@@ -955,8 +1043,9 @@ def _run_reconciliation(c, firm_id, job_id, actor):
     results, exceptions, summary = gst_engine.reconcile(
         load("books"), portal_rows, client["state_code"], client["gstin"],
         prior_book_keys=prior_books, prior_claimed_keys=prior_claimed,
-        prior_portal_keys=prior_portal, verified_evidence_keys=verified_keys, resolved_blockers=resolved_blockers,
-        rcm_verified_keys=rcm_verified_keys)
+        prior_portal_keys=prior_portal, verified_evidence_keys=set(), resolved_blockers=resolved_blockers,
+        rcm_verified_keys=_ev_sets["rcm"], import_boe_keys=_ev_sets["import_boe"],
+        import_igst_keys=_ev_sets["import_igst"], isd_verified_keys=_ev_sets["isd"])
     data_hash = _data_hash(c, job_id)
 
     c.execute("DELETE FROM recon_results WHERE job_id=?", (job_id,))
@@ -1059,7 +1148,7 @@ def _validate_ai_citations(c, firm_id, job, citations):
             if not hit:
                 return cit
             continue
-        if cit.startswith("deterministic-extractor:"):
+        if cit in ai_worker.EXTRACTOR_REGISTRY:
             continue
         return cit
     return None
@@ -2207,12 +2296,21 @@ class Handler(BaseHTTPRequestHandler):
                                                     "doc_type": data.get("doc_type", "INV")})
                         purpose = (data.get("purpose") or "").strip()
                         _meta = None
+                        if purpose and purpose not in PURPOSE_SPECIFIC:
+                            return self.send_json({"error": f"unsupported evidence purpose: {purpose}", "code": "UNSUPPORTED_PURPOSE"}, 422)
                         if purpose == "RCM_TAX_PAYMENT":
-                            if not _signature_ok(filename, raw):
-                                return self.send_json({"error": "file signature does not match its type (malformed/fake document)", "code": "RCM_EVIDENCE_INVALID"}, 422)
+                            if ext != ".pdf" or not _validate_pdf_structure(raw):
+                                return self.send_json({"error": "RCM payment evidence must be a structurally valid PDF document", "code": "RCM_EVIDENCE_INVALID"}, 422)
                             _meta, _err = _validate_rcm_payment_meta(c, jid, ikey, data)
                             if _err:
                                 return self.send_json({"error": _err, "code": "RCM_EVIDENCE_INVALID"}, 422)
+                        elif purpose:
+                            if ext not in (".pdf", ".png", ".jpg", ".jpeg") or not _signature_ok(filename, raw):
+                                return self.send_json({"error": "purpose-specific evidence must be a PDF/PNG/JPG document with matching signature", "code": "EVIDENCE_INVALID"}, 422)
+                            _err = _validate_purpose_meta(c, jid, ikey, purpose, data)
+                            if _err:
+                                return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
+                            _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
                                               ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
@@ -2251,8 +2349,8 @@ class Handler(BaseHTTPRequestHandler):
                                         (parts[4], jid, firm)).fetchone()
                         if not doc:
                             return self.send_json({"error": "evidence document not found"}, 404)
-                        if doc["purpose"] != "RCM_TAX_PAYMENT":
-                            return self.send_json({"error": "substantive review applies only to RCM_TAX_PAYMENT evidence", "code": "WRONG_PURPOSE"}, 422)
+                        if doc["purpose"] not in PURPOSE_SPECIFIC:
+                            return self.send_json({"error": "substantive review applies only to purpose-specific evidence (RCM/import/ISD)", "code": "WRONG_PURPOSE"}, 422)
                         if doc["uploaded_by"] == actor:
                             return self.send_json({"error": "four-eyes: the uploader cannot substantively review their own evidence", "code": "SAME_USER_VERIFICATION"}, 403)
                         if not doc["verified_at"] or not _evidence_doc_valid(c, doc):
@@ -2305,12 +2403,21 @@ class Handler(BaseHTTPRequestHandler):
                         _meta = None
                         _ikey_exc = gst_engine.match_key({"supplier_gstin": ex["supplier_gstin"],
                                                           "invoice_no": ex["invoice_no"], "doc_type": ex["doc_type"]})
+                        if purpose and purpose not in PURPOSE_SPECIFIC:
+                            return self.send_json({"error": f"unsupported evidence purpose: {purpose}", "code": "UNSUPPORTED_PURPOSE"}, 422)
                         if purpose == "RCM_TAX_PAYMENT":
-                            if not _signature_ok(filename, raw):
-                                return self.send_json({"error": "file signature does not match its type (malformed/fake document)", "code": "RCM_EVIDENCE_INVALID"}, 422)
+                            if ext != ".pdf" or not _validate_pdf_structure(raw):
+                                return self.send_json({"error": "RCM payment evidence must be a structurally valid PDF document", "code": "RCM_EVIDENCE_INVALID"}, 422)
                             _meta, _err = _validate_rcm_payment_meta(c, jid, _ikey_exc, data)
                             if _err:
                                 return self.send_json({"error": _err, "code": "RCM_EVIDENCE_INVALID"}, 422)
+                        elif purpose:
+                            if ext not in (".pdf", ".png", ".jpg", ".jpeg") or not _signature_ok(filename, raw):
+                                return self.send_json({"error": "purpose-specific evidence must be a PDF/PNG/JPG document with matching signature", "code": "EVIDENCE_INVALID"}, 422)
+                            _err = _validate_purpose_meta(c, jid, _ikey_exc, purpose, data)
+                            if _err:
+                                return self.send_json({"error": _err, "code": "EVIDENCE_INVALID"}, 422)
+                            _meta = {k: data.get(k) for k in ("boe_no", "amount", "document_ref", "challan_ref", "payment_date") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor,
                                               invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta)
                         invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
@@ -2462,6 +2569,21 @@ class Handler(BaseHTTPRequestHandler):
                     if not c.execute("SELECT summary FROM summaries WHERE job_id=?", (jid,)).fetchone():
                         c.rollback()
                         return self.send_json({"error": "No successful reconciliation exists for this job", "code": "NO_RECONCILIATION"}, 409)
+                    # R9 WS1: re-evaluate eligibility + evidence NOW, inside the same
+                    # serialized transaction that will create the approval snapshot.
+                    try:
+                        _run_reconciliation(c, firm, jid, actor)
+                    except Exception as ex:
+                        c.rollback()
+                        audit(c, firm, jid, actor, "approval_rerun_failed", str(ex)[:200]); c.commit()
+                        return self.send_json({"error": "reconciliation re-evaluation failed at approval", "detail": str(ex)[:200]}, 500)
+                    job = dict(job_or_none(c, user, jid))
+                    _invalid_ev = _invalid_verified_evidence(c, firm, jid)
+                    if _invalid_ev:
+                        audit(c, firm, jid, actor, "approval_rejected_evidence_invalid", f"invalid={_invalid_ev}")
+                        c.commit()
+                        return self.send_json({"error": "evidence supporting this package is missing/altered/unverified at approval time",
+                                               "code": "EVIDENCE_INVALID_AT_APPROVAL", "invalid_evidence": _invalid_ev}, 409)
                     open_excs = [dict(r) for r in c.execute(
                         f"SELECT * FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC}", (jid,))]
                     hard = [e for e in open_excs if e["type"] in HARD_BLOCKERS]
@@ -2510,6 +2632,16 @@ class Handler(BaseHTTPRequestHandler):
                     approval = c.execute("SELECT * FROM approvals WHERE job_id=? AND firm_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1", (jid, firm)).fetchone()
                     if not approval or approval["invalidated_at"]:
                         return self.send_json({"error": "approval snapshot missing/invalidated; re-approval required", "code": "APPROVAL_INVALIDATED"}, 409)
+                    _invalid_ev = _invalid_verified_evidence(c, firm, jid)
+                    if _invalid_ev:
+                        # fail closed: invalidate the approval, reopen review, audit - no filing recorded
+                        c.execute("UPDATE approvals SET invalidated_at=datetime('now') WHERE id=?", (approval["id"],))
+                        try_transition(c, firm, jid, "awaiting_review", actor, "evidence_invalid_at_filing")
+                        audit(c, firm, jid, actor, "approval_invalidated", f"evidence invalid at filing: {_invalid_ev}")
+                        audit(c, firm, jid, actor, "filing_rejected_evidence_invalid", f"invalid={_invalid_ev}")
+                        c.commit()
+                        return self.send_json({"error": "evidence supporting the approved package is missing/altered at filing time; approval invalidated",
+                                               "code": "EVIDENCE_INVALID_AT_FILING", "invalid_evidence": _invalid_ev}, 409)
                     current_hash = compute_package_hash(c, firm, dict(job))
                     if current_hash != approval["package_hash"]:
                         return self.send_json({"error": "data changed since approval (package hash mismatch); re-approval required",
