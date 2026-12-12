@@ -84,8 +84,10 @@ class TestEncryptionAndAudit(unittest.TestCase):
         # correct layout -> PASS
         good_key = os.path.join(self.tmp, "keys", "k.key"); os.makedirs(os.path.dirname(good_key), exist_ok=True)
         open(good_key, "wb").write(os.urandom(32))
+        tmp_dir = os.path.join(self.tmp, "tmp"); os.makedirs(tmp_dir, exist_ok=True)
         r = subprocess.run([sys.executable, os.path.join(ROOT, "encryption_check.py"),
                             "--data-dir", data_dir, "--backup-dir", backup_dir, "--key-file", good_key,
+                            "--temp-dir", tmp_dir,
                             "--encrypted-root", self.tmp], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
