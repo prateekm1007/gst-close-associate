@@ -24,7 +24,7 @@
 WS1 filing-refresh **PASS** · WS2 document structure **PASS** · WS3 Import/ISD metadata **PASS** · WS4 generic fallback removal **PASS**.
 
 ## 4. GST calculations independently checked
-Golden layers unchanged (reported ₹79,059.94 · potential ₹77,259.94 · evidence-verified ₹29,859.94 · claim-ready ₹29,859.94 · at-risk ₹49,200.00). New hand cases: Import staged (generic ₹0 → BoE-only ₹0 → IGST-only ₹0 → both ₹18,000 claim-ready; tamper → ₹0), ISD (generic ₹0 → distribution doc ₹1,800 → tamper ₹0), RCM (integrity-only ₹0 → CA-substantive ₹1,800 → tamper-after-approval filing 409 + summary ₹0).
+Golden layers unchanged (reported ₹79,059.94 · potential ₹77,259.94 · evidence-verified ₹29,859.94 · claim-ready ₹29,859.94 · at-risk ₹49,200.00). Fixture note (R10 §2): `golden_books.csv`/`golden_gstr2b.csv` previously carried blank invoice dates; they now carry 2026-11-05 (the period the hand totals represent) and `GOLDEN_SHA256.txt` was regenerated in the same commit — hand totals themselves are unchanged. The pilot synthetic report was regenerated accordingly (synthetic only). New hand cases: Import staged (generic ₹0 → BoE-only ₹0 → IGST-only ₹0 → both ₹18,000 claim-ready; tamper → ₹0), ISD (generic ₹0 → distribution doc ₹1,800 → tamper ₹0), RCM (integrity-only ₹0 → CA-substantive ₹1,800 → tamper-after-approval filing 409 + summary ₹0).
 
 ## 5. Monthly and QRMP E2E results
 Retained green (monthly lifecycle, QRMP quarter). New R10 flows: filing-time tamper/delete refresh (summary ₹0 after rejection), staged Import/ISD purpose progression with intermediate assertions at every stage.

@@ -8,10 +8,10 @@
   "scenarios": [
     {
       "scenario": "clean_matched",
-      "seconds": 0.39,
+      "seconds": 0.34,
       "human_interventions": 13,
       "measured_staff_active_seconds": 0.0,
-      "measured_ca_review_seconds": 0.063,
+      "measured_ca_review_seconds": 0.064,
       "client_wait_seconds": 0.0,
       "audit_gap_proxy_minutes": 0.0,
       "status": "closed",
@@ -25,12 +25,12 @@
     },
     {
       "scenario": "sample_story",
-      "seconds": 1.05,
+      "seconds": 0.98,
       "human_interventions": 40,
-      "measured_staff_active_seconds": 0.691,
-      "measured_ca_review_seconds": 0.061,
+      "measured_staff_active_seconds": 0.643,
+      "measured_ca_review_seconds": 0.041,
       "client_wait_seconds": 0.0,
-      "audit_gap_proxy_minutes": 0.1,
+      "audit_gap_proxy_minutes": 0.0,
       "status": "closed",
       "exceptions_expected": [
         [
@@ -116,10 +116,10 @@
     },
     {
       "scenario": "golden_dataset",
-      "seconds": 1.62,
+      "seconds": 1.42,
       "human_interventions": 57,
-      "measured_staff_active_seconds": 1.108,
-      "measured_ca_review_seconds": 0.094,
+      "measured_staff_active_seconds": 1.065,
+      "measured_ca_review_seconds": 0.07,
       "client_wait_seconds": 0.0,
       "audit_gap_proxy_minutes": 0.1,
       "status": "closed",
@@ -255,9 +255,9 @@
     "workflow_completion_rate": 1.0,
     "failure_rate": 0.6666666666666666,
     "recovery_rate": 1.0,
-    "avg_seconds_per_workflow": 1.0206666666684516,
-    "measured_staff_active_seconds_total": 1.799,
-    "measured_ca_review_seconds_total": 0.218,
+    "avg_seconds_per_workflow": 0.9166666666666666,
+    "measured_staff_active_seconds_total": 1.708,
+    "measured_ca_review_seconds_total": 0.17500000000000002,
     "measured_client_wait_seconds_total": 0.0,
     "avg_measured_ca_review_minutes_per_client_period": 0.001
   },
@@ -266,7 +266,7 @@
     "fp": 0,
     "fn": 0,
     "interventions": 110,
-    "audit_gap_proxy_minutes": 0.2,
+    "audit_gap_proxy_minutes": 0.1,
     "completed": 3,
     "failures": 2,
     "recoveries": 2
