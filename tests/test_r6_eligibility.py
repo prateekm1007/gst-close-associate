@@ -76,7 +76,7 @@ class TestRCMVerifiedEvidenceAPI(unittest.TestCase):
                                    {"filename": "challan.pdf", "content_type": "application/pdf",
                                     "content_base64": base64.b64encode(b"%PDF-challan").decode(),
                                     "purpose": "RCM_TAX_PAYMENT", "tax_period": "2026-12",
-                                    "payment_date": "2026-12-10", "challan_ref": "CH-9", "amount": 1800,
+                                    "payment_date": "2026-12-10", "challan_ref": "CHALLAN-2026-009", "amount": 1800,
                                     "tax_split": {"cgst": 900, "sgst": 900, "igst": 0, "cess": 0},
                                     "supplier_gstin": "29AAKCB9012C3ZR", "invoice_no": "RCM-9", "doc_type": "INV"})
         self.assertEqual(code, 201, up)
@@ -84,6 +84,14 @@ class TestRCMVerifiedEvidenceAPI(unittest.TestCase):
         code, _ = self.staff.call("POST", f"/api/jobs/{job_verde}/evidence/{up['evidence_id']}/verify", {})
         self.assertEqual(code, 403)
         code, _ = self.ca.call("POST", f"/api/jobs/{job_verde}/evidence/{up['evidence_id']}/verify", {})
+        self.assertEqual(code, 200)
+        # R8: integrity alone is not enough - a separate CA substantive review is required
+        code, _ = self.ca.call("POST", f"/api/jobs/{job_verde}/run-reconciliation", {})
+        self.assertEqual(code, 200)
+        _, d = self.ca.call("GET", f"/api/jobs/{job_verde}")
+        self.assertEqual(d["summary"]["claim_ready_amount"], "0.00")
+        code, _ = self.ca2.call("POST", f"/api/jobs/{job_verde}/evidence/{up['evidence_id']}/substantive-verify",
+                                {"attestation": "I reviewed the challan amount and tax heads against invoice RCM-9 and the books entry"})
         self.assertEqual(code, 200)
         code, _ = self.ca.call("POST", f"/api/jobs/{job_verde}/run-reconciliation", {})
         self.assertEqual(code, 200)
