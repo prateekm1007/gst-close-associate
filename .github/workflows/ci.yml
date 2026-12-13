@@ -55,14 +55,17 @@ jobs:
                          "encryption_check.py", "audit_verify.py", "pilot_harness.py", "GST_DB_PATH", "template"]:
               assert needle in readme, f"README missing {needle}"
           read("deploy/ENCRYPTION.md"); read("R5_REPORT.md")
-          coder = read("CODER_CONSTITUTION.md")
+          constitution = read("constitution.md")
+          coder_old = read("CODER_CONSTITUTION.md")
           agents = read("AGENTS.md")
           engineering = read("ENGINEERING_CONSTITUTION.md")
-          assert "MANDATORY PRE-CODE READ" in coder, "coder constitution read gate missing"
-          assert "CODER_CONSTITUTION.md" in agents, "AGENTS.md must mandate the coder constitution"
+          assert "Mandatory pre-code read" in agents, "AGENTS pre-code read gate missing"
+          assert agents.splitlines()[0].startswith("Read constitution.md in full. Paste the PREFLIGHT block"), "AGENTS.md first line must mandate constitution.md + PREFLIGHT"
+          assert "SUPERSEDED" in coder_old.splitlines()[0] or "SUPERSEDED" in "\n".join(coder_old.splitlines()[:8]), "CODER_CONSTITUTION.md must be marked superseded by constitution.md"
+          assert "single canonical" in constitution.lower(), "constitution.md must be the single canonical execution constitution"
           for needle in ["transaction ownership", "durable deletion", "server-controlled",
                          "end-to-end", "Definition of Done", "independent approving review"]:
-              assert needle.lower() in coder.lower(), f"coder constitution missing invariant: {needle}"
+              assert needle.lower() in constitution.lower(), f"constitution.md missing invariant: {needle}"
           gov = agents + "\n" + engineering
           low = gov.lower()
           assert "(version 1.1, r10)" in low or "version 1.1, r10" in low or "r10" in low

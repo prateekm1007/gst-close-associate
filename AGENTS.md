@@ -2,24 +2,26 @@ Read constitution.md in full. Paste the PREFLIGHT block into the PR description 
 # AGENTS.md — GST Close Associate (version 1.2, R10)
 
 Practical working rules for every human or AI contributor. The binding domain
-constitution is ENGINEERING_CONSTITUTION.md; the binding execution constitution
-is CODER_CONSTITUTION.md. This file is the operational summary.
+constitution is ENGINEERING_CONSTITUTION.md; the SINGLE canonical execution
+constitution is constitution.md (CODER_CONSTITUTION.md v1.0 is superseded by it
+and retained for history only). This file is the operational summary.
 
 ## Mandatory pre-code read — STOP until complete
 
 Before ANY implementation, refactor, migration, test edit, dependency change,
 CI change or release action, read all three files in full, in this order:
 
-1. AGENTS.md (this complete file).
-2. ENGINEERING_CONSTITUTION.md (complete domain and product invariants).
-3. CODER_CONSTITUTION.md (complete execution, testing and delivery rules).
+1. constitution.md (single canonical execution constitution, v2.0).
+2. AGENTS.md (this complete file).
+3. ENGINEERING_CONSTITUTION.md (complete domain and product invariants).
 
 Then inspect the exact current branch/PR head, relevant release report, source
 call paths, migrations, scheduler behaviour and tests. Prior chat summaries,
 commit messages, stale reports and previous branch snapshots are not evidence
 of the current implementation. Produce the short Execution Contract required
-by CODER_CONSTITUTION.md before coding. A skipped read is a stop-the-line
-violation, not an acceptable shortcut.
+by constitution.md (PREFLIGHT block in the PR description, D-1 invariants)
+before coding. A skipped read is a stop-the-line violation, not an acceptable
+shortcut.
 
 ## Repository & branches
 - main is protected: mandatory CI test (3.11/3.12/3.13) checks (strict) +
@@ -104,7 +106,7 @@ violation, not an acceptable shortcut.
 17. **Transaction ownership is explicit.** A helper must not commit or roll
     back a caller-owned transaction. Every critical recheck and protected
     destructive effect share the required DB lock. Filesystem failure never
-    causes metadata to be deleted as if successful. Follow CODER_CONSTITUTION.md.
+    causes metadata to be deleted as if successful. Follow constitution.md (D-7).
 18. **Semantic types are server-controlled.** Idempotency keys and event IDs
     are untrusted request data; they never prove privileged event/message type.
     Legacy migration requires genuine record linkage and recipient/tenant checks.

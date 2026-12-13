@@ -9,6 +9,17 @@ Precedence: Constitution > feature request > AGENTS.md > habit. Domain rules
 (`ENGINEERING_CONSTITUTION.md`, statutory/security articles) apply in addition.
 Amend only through a reviewed PR that says "AMENDS CONSTITUTION" in the title.
 
+**Canonical status (Amendment A, 2026-12-13).** This file is the SINGLE canonical
+execution constitution for this repository. `CODER_CONSTITUTION.md` v1.0 is
+superseded by this file (banner at its head; retained for history only). Its unique
+binding safeguards are incorporated here and remain in force: explicit transaction
+ownership contracts (D-7), the durable deletion protocol incl. every crash phase
+(D-7), server-controlled message typing and anti-spoofing linkage (D-7, S-1),
+authenticated cryptographic readiness for every active ciphertext (D-8),
+scheduler-driven end-to-end tests through production entry points (T-1, Part V),
+and honest reporting with independent approving review as a distinct gate (C-1, G-4,
+Part V). Where this file and the superseded file conflict, this file wins.
+
 ---------------------------------------------------------------------------------------
 ## PART 0 — OPERATING CONTRACT
 
@@ -58,8 +69,11 @@ Format: **ID** rule — *evidence (Part IV)* — enforced by [CI | Auditor | Sel
   script or copied from CI output, never typed from memory. If unavailable, omit them.
   — *E-11* — CI (docs check forbids hand-typed counts).
 **C-3** Evidence lives in the repo at the commit it describes. "Recorded in the PR
-  comment later" is not evidence. State the head SHA the report describes.
-  — *E-11* — Auditor.
+  comment later" is not evidence. Reports use two explicit identifiers:
+  `verified_code_head` (the exact code SHA tested) and `report_commit` (the commit
+  containing the report). Post-push CI evidence binds to `verified_code_head` via
+  CI checks/artifacts or a PR evidence record; a report never pretends to contain
+  its own future CI results. — *E-11* — Auditor.
 **C-4** One current-state report (`STATUS.md`, ≤150 lines). History moves to
   `docs/history/`. No duplicated sections, no per-round addenda stacked in one file.
   — *E-11* — CI (line cap, duplicate-heading check).
@@ -82,22 +96,48 @@ Format: **ID** rule — *evidence (Part IV)* — enforced by [CI | Auditor | Sel
   capability, sink, or table (grep output pasted) and show each is covered. A control on
   one path and not its sibling is a defect. — *E-03 (reset-mfa vs mfa/disable),
   E-01 (invoice vs credit note), E-04 (receipts for documents only)* — Auditor.
-**D-3** Both signs, all document types. Any gate touching money is analysed and tested for
-  positive and negative amounts and for every doc type (INV, DN, CN, RCM, import, ISD).
+**D-3** Both signs, applicable document types. Any gate touching money is analysed and
+  tested for positive and negative amounts across the doc types it applies to (INV, DN,
+  CN, RCM, import, ISD). The coder documents which types are applicable to the changed
+  gate, tests ALL applicable types, and explicitly justifies each exclusion in the
+  PR/commit (meaningless tests are not required; unjustified exclusions are defects).
   Blockers may zero a *claim*; they may never remove a *reduction*. — *E-01* — Self + CI.
-**D-4** Pre-authentication surface is constant-cost: no unbounded writes, no audit/log
-  amplification, no per-request allocation proportional to attacker input; identical
-  timing and response for existing vs unknown identities. — *E-08, E-09* — Auditor.
-**D-5** Sink discipline. Untrusted strings entering headers, filenames, paths, SQL, logs,
-  audit rows, or templates pass through ONE shared validator/encoder. Fuzz set per sink:
-  CR/LF, NUL, C0/C1, bidi overrides, zero-width, `%`/`_`, Unicode beyond Latin-1, 10 KB.
-  — *E-06* — CI (shared fuzz test) + Auditor.
+**D-4** Pre-authentication surface is bounded: no unbounded writes, no audit/log
+  amplification, no per-request allocation proportional to attacker input; equivalent
+  work and response semantics for existing vs unknown identities (no account-
+  enumeration oracle), verified by statistical timing tests within a stated tolerance
+  — exact-equality timing is not required and must not be claimed. — *E-08, E-09* — Auditor.
+**D-5** Sink discipline (context-specific). Untrusted strings follow ONE shared
+  validation policy (reject/encode rules per field class), but each sink uses its
+  own encoder: HTTP header encoding for headers, filename policy for paths/names,
+  parameterized SQL (never string-formatted values; identifiers only from an
+  allowlist), structured/log-safe encoding for logs and audit rows, and contextual
+  escaping for templates. One universal encoder for all sinks is unsafe and forbidden.
+  Fuzz set per sink: CR/LF, NUL, C0/C1, bidi overrides, zero-width, `%`/`_`, Unicode
+  beyond Latin-1, 10 KB. — *E-06* — CI (shared fuzz test) + Auditor.
 **D-6** Fail closed on read errors. A failed lookup is never interpreted as "absent".
-**D-7** Concurrency. Name the lock and the ordering. No check-then-act across separate
-  transactions without a re-check under the lock. Side effects commit inside the fence
-  that proves ownership, or are idempotent by receipt. — *E-04, E-13* — Auditor.
+**D-7** Concurrency and durable deletion. Name the lock and the ordering. No
+  check-then-act across separate transactions without a re-check under the lock.
+  Transaction ownership is explicit in every function contract (owns / participates /
+  entry-point takeover): a helper must NEVER commit or roll back a caller-owned
+  transaction, and must assert a no-open-transaction precondition where it owns its
+  own. Cross-connection serialization uses database locking (e.g. BEGIN IMMEDIATE),
+  never a process-local mutex alone. Every destructive filesystem effect follows the
+  durable-deletion protocol: intent (tenant, parent, file class, path, phase, audit
+  context) committed BEFORE unlink; locked revalidation immediately before unlink;
+  file+metadata+intent-complete reconciled atomically; every crash phase (intent
+  created, removal started, file removed, metadata pending, completion recorded,
+  extension-interrupted, storage unavailable, parent missing) recovers idempotently;
+  a missing parent fails closed retained, never silently destroyed; every file class
+  (evidence, imported originals) and every deletion entry point (sweep, job delete,
+  bulk purge, client delete) follows the same protocol. Side effects commit inside
+  the fence that proves ownership, or are idempotent by receipt. — *E-04, E-13* — Auditor.
 **D-8** Secrets: never plaintext at rest, in logs, in audit rows, in URLs, or in outbox
-  bodies. One key-management path. — *E-16* — Auditor.
+  bodies. One key-management path. Encrypted-data readiness must AUTHENTICATE every
+  active ciphertext under the configured key (wrong key, tampered or malformed
+  ciphertext fails closed); the mere presence or byte-length of a key proves nothing.
+  Revocation tombstones are preserved and never resurrect a global fallback.
+  — *E-16* — Auditor.
 **D-9** Controls may extend a legal/safety floor but never lower it. Any configurable or
   user-recorded value that controls retention, eligibility, or deletion is clamped to the
   statutory minimum in code, not in the UI. — *E-07* — Self + Auditor.
@@ -131,7 +171,10 @@ Format: **ID** rule — *evidence (Part IV)* — enforced by [CI | Auditor | Sel
   `addCleanup`. A failing assertion must never leave a lock held. — *E-10* — CI
   (`-W error::ResourceWarning`).
 **T-3** No wall-clock waits over 1 s. Inject the clock / TOTP step. Full suite budget:
-  ≤4 min on 1 vCPU. A slow suite is a flake factory. — *E-10, E-05* — CI.
+  ≤4 min on 1 vCPU — this is an OPEN performance requirement until measured otherwise:
+  STATUS.md records the measured baseline and the identified long waits, and T-3 is
+  satisfied only when a measured run meets the budget. A slow suite is a flake factory.
+  — *E-10, E-05* — CI.
 **T-4** Fail-first. Each regression test is shown failing on the pre-fix commit and
   passing on the fix (pasted in the closure matrix).
 **T-5** Adversarial pairing. Each security fix ships with ≥1 sibling-path bypass attempt
@@ -150,8 +193,10 @@ Format: **ID** rule — *evidence (Part IV)* — enforced by [CI | Auditor | Sel
 **G-2** Run the full suite and lint locally on the exact commit you push; paste the final
   line (`Ran N tests … OK`) in the report.
 **G-3** Keep PRs reviewable: target ≤1,000 changed lines, single theme. If the work is
-  bigger, split into stacked PRs.
-  — *E-13* (PR #1: 37 commits, +8,702/−508).
+  bigger, split into stacked PRs. This limit applies to FUTURE PRs and corrective PRs;
+  PR #1 (already far beyond it) is a documented historical exception — do not apply
+  retroactively, rewrite its history, or split the current release without an explicit
+  owner strategy change. — *E-13* (PR #1: 37 commits, +8,702/−508).
 **G-4** Review threads: reply with fix commit + test id, then resolve. Before claiming
   "resolved", paste the GraphQL counts. Request an automated review at the new head
   and wait for it before declaring done. — *E-02* — Auditor.
@@ -200,7 +245,7 @@ For your own diff, answer in writing:
 
 ### III-4 STATUS.md TEMPLATE (≤150 lines, current state only)
 ```
-Head: <sha>   Branch: <name>   Generated: <date>   (numbers below are script output)
+verified_code_head: <sha>   report_commit: <sha>   Branch: <name>   Generated: <date>   (numbers below are script output)
 CI at head: push <run id> <result> | pull_request <run id> <result>  (all matrix cells)
 Tests: collected N, passed N, isolation check: <result>, suite time: <s>
 Threads (GraphQL): total X, resolved Y, unresolved Z

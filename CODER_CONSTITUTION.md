@@ -1,3 +1,9 @@
+> **SUPERSEDED (2026-12-13):** This file (CODER_CONSTITUTION.md v1.0) is superseded as
+> the canonical execution constitution by `constitution.md` v2.0 at the repo root,
+> which incorporates its unique safeguards (transaction ownership, durable deletion,
+> authenticated cryptographic readiness, scheduler-driven end-to-end tests, honest
+> reporting). Retained for history only — new work follows constitution.md.
+
 # Coder Constitution — Engineering Execution and Delivery
 Version 1.0 · GST Close Associate · Binding for every human and AI contributor
 
