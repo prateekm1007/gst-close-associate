@@ -55,7 +55,15 @@ jobs:
                          "encryption_check.py", "audit_verify.py", "pilot_harness.py", "GST_DB_PATH", "template"]:
               assert needle in readme, f"README missing {needle}"
           read("deploy/ENCRYPTION.md"); read("R5_REPORT.md")
-          gov = read("AGENTS.md") + "\n" + read("ENGINEERING_CONSTITUTION.md")
+          coder = read("CODER_CONSTITUTION.md")
+          agents = read("AGENTS.md")
+          engineering = read("ENGINEERING_CONSTITUTION.md")
+          assert "MANDATORY PRE-CODE READ" in coder, "coder constitution read gate missing"
+          assert "CODER_CONSTITUTION.md" in agents, "AGENTS.md must mandate the coder constitution"
+          for needle in ["transaction ownership", "durable deletion", "server-controlled",
+                         "end-to-end", "Definition of Done", "independent approving review"]:
+              assert needle.lower() in coder.lower(), f"coder constitution missing invariant: {needle}"
+          gov = agents + "\n" + engineering
           low = gov.lower()
           assert "(version 1.1, r10)" in low or "version 1.1, r10" in low or "r10" in low
           for needle in ["72 months", "section 16(4)", "purpose-specific", "step-up",
