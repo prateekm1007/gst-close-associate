@@ -40,7 +40,7 @@ def retrieve_rules(query_terms):
 
 
 _REDACT_PATTERNS = [
-    (re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b"), "[GSTIN]"),
+    (re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b", re.IGNORECASE), "[GSTIN]"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[EMAIL]"),
     # PAN: 5 letters, 4 digits, 1 letter (holder-type char); optional separators
     (re.compile(r"\b[A-Za-z]{5}[ -]?\d{4}[ -]?[A-Za-z]\b"), "[PAN]"),
@@ -70,6 +70,7 @@ _PII_FIELD_KEYS = {
     "pan", "aadhaar", "aadhar", "bank_account", "bankaccount", "account_no",
     "account_number", "ifsc", "phone", "mobile", "email", "email_address",
     "contact_phone", "contact_email", "password", "secret", "token",
+    "gstin", "supplier_gstin", "recipient_gstin", "buyer_gstin",
     # Named parties (corrective F-12): customer/supplier/contact/party names
     "customer_name", "supplier_name", "contact_name", "contact_person",
     "party_name", "buyer_name", "seller_name", "consignee_name", "ship_to_name",
