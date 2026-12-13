@@ -1,6 +1,7 @@
 """R2 Rule 4: MFA, password reset, persistent throttling, session revocation.
-Order matters (alphabetical): MFA -> password reset (changes staff password)
--> persistent throttling -> admin revocation."""
+Self-contained per test (N-2/T-1): tests that need the post-reset staff
+password set it explicitly via _set_staff_password instead of depending on
+test_2 having run first."""
 import base64, hashlib, hmac, os, struct, sys, tempfile, threading, time, unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -35,6 +36,17 @@ class TestAuthR2(unittest.TestCase):
     def tearDownClass(cls):
         server.RESET_TOKEN_EXPOSED_FOR_TESTS = False
         cls.srv.shutdown(); cls.srv.server_close()
+
+    def _set_staff_password(self, pw):
+        """Self-contained fixture (N-2): set staff password directly so tests
+        needing the post-reset password do not depend on test_2 ordering."""
+        c = server.conn()
+        try:
+            c.execute("UPDATE users SET password_hash=? WHERE email=?",
+                      (server.hash_password(pw), STAFF[0]))
+            c.commit()
+        finally:
+            c.close()
 
     def test_1_mfa_enroll_login_and_replay_rejection(self):
         code, data = self.staff.call("POST", "/api/auth/mfa/enroll", {})
@@ -94,7 +106,9 @@ class TestAuthR2(unittest.TestCase):
         self.assertGreaterEqual(n, 10)
 
     def test_4_admin_session_revocation(self):
-        # staff password was changed in test_2 and MFA is enabled; log in fully via stored secret.
+        # Self-contained (N-2): set the post-reset password explicitly rather
+        # than depending on test_2; MFA secret/counter come from the DB.
+        self._set_staff_password(STAFF_NEW_PW)
         # TOTP replay protection consumes accepted counters, so wait until the current
         # 30s counter has advanced beyond the last accepted one (test_1 consumed a future code).
         c = server.conn()
@@ -131,6 +145,9 @@ class TestAuthR2(unittest.TestCase):
                   "reason": "lost authenticator"}
         code, data = self.ca.call("POST", "/api/admin/reset-mfa", {"user_id": staff_id, **stepup})
         self.assertEqual(code, 200, data)
+        # Self-contained (N-2): the login below uses the post-reset password;
+        # set it explicitly instead of depending on test_2 having run first.
+        self._set_staff_password(STAFF_NEW_PW)
         cl = Client(self.port)
         code, data = cl.call("POST", "/api/auth/login", {"email": STAFF[0], "password": STAFF_NEW_PW}, csrf=False)
         self.assertEqual(code, 200, data)

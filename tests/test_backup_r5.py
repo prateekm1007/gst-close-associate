@@ -115,10 +115,15 @@ class TestBackupR5(unittest.TestCase):
         r = self._cli("--out", os.path.join(blocker, "sub"), "--key-file", self.key)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(blocker, "sub")))
+        # Self-contained (N-2): create this test's OWN encrypted backup instead
+        # of depending on test_cli_default_db_path... having populated backups/.
+        own_backups = os.path.join(self.tmp, "backups-writefail")
+        r = self._cli("--out", own_backups, "--key-file", self.key)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # decrypt output path is a directory -> fails cleanly, no staged tmp left beside it
-        enc = [f for f in os.listdir(os.path.join(self.tmp, "backups")) if f.endswith(".db.enc")][0]
+        enc = [f for f in os.listdir(own_backups) if f.endswith(".db.enc")][0]
         out_dir = os.path.join(self.tmp, "decrypt-out-dir"); os.makedirs(out_dir, exist_ok=True)
-        r = self._cli("--decrypt", os.path.join(self.tmp, "backups", enc), "--out", out_dir, "--key-file", self.key)
+        r = self._cli("--decrypt", os.path.join(own_backups, enc), "--out", out_dir, "--key-file", self.key)
         self.assertNotEqual(r.returncode, 0)
         leftovers = [f for f in os.listdir(self.tmp) if ".tmp-" in f]
         self.assertEqual(leftovers, [])

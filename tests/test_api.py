@@ -153,6 +153,15 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(code, 422)
 
     def test_resolve_all_then_approve_file_package(self):
+        # Self-contained (N-2): perform the follow-up loop in this test rather
+        # than depending on test_followup_loop_never_resolves_on_note_alone
+        # having recorded the client reply earlier in the same DB.
+        code, data = self.ca.call("POST", f"/api/jobs/{JOB}/request-documents", {"channel": "whatsapp"})
+        self.assertEqual(code, 200, data)
+        code, data = self.ca.call("POST", f"/api/jobs/{JOB}/client-reply",
+                                  {"note": "Supplier confirmed corrections",
+                                   "event_id": "evt-resolve-self-contained", "evidence_ref": ""})
+        self.assertEqual(code, 200, data); self.assertEqual(data["resolved"], 0)
         _, detail = self.ca.call("GET", f"/api/jobs/{JOB}")
         for e in detail["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):
