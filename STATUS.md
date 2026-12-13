@@ -1,6 +1,6 @@
 # STATUS — GST Close Associate (R10 / PR #1)
 
-Head: 904f377 (code head; docs commits incl. this STATUS on top) · Branch: r10 · Generated: 2026-12-13 (numbers from tools/evidence.py output at generation)
+verified_code_head: 904f377 (runtime code; CI below binds to it) · report_commit: this STATUS commit on top of governance + N-1..N-4 commits (final SHA in PR evidence comment) · Branch: r10 · Generated: 2026-12-13 (numbers from tools/evidence.py output at generation)
 CI at head: push 49132340577 success | pull_request 49132346477 success (all matrix cells at code head 904f377; final-head run IDs in PR evidence comment)
 Tests: collected=314 passed=314 isolation_check: 314/314 passed alone (tools/isolation_check.py --jobs 4, 898.5s) suite_time=1490.8s (local full run at 585a6fe) baseline=284 (TEST_COUNT_BASELINE.txt, CI-enforced)
 Threads (GraphQL): total=42 resolved=42 unresolved=0
@@ -65,8 +65,11 @@ refactor commits that update quality_baseline.json with the extraction note.
   datasets without them are labelled NOT_TRACKED (visible, not silent). No GRN/payment
   ledger UI; Rule 37 interest (s.50) flagged in exceptions, not computed; Rule 37
   applies to the normal channel (receipt gate applies to all channels).
-- T-3 budget not met: full suite ~1490s local (TOTP-window waits throughout); <=240s
-  on 1 vCPU requires clock injection across auth tests (separate future round).
+- T-3 is an OPEN performance requirement: budget <=240s/1vCPU vs measured 1490.8s
+  local full run (1298s on CI 3.11 at 94da331). Longest isolated tests are dominated
+  by TOTP-window wall-clock waits (corrective2 statutory-dates 218s, corrective5
+  concurrent-claims 121s in isolation timings). Clock injection is tracked under
+  Follow-ups; T-3 is NOT declared satisfied because the suite eventually passes.
 - External gates open: host encryption attestation, real provider delivery, genuine
   portal exports, Phase 7 CA pilot (TDS/ITR blocked until it passes).
 
@@ -77,6 +80,15 @@ refactor commits that update quality_baseline.json with the extraction note.
 - Independent approving review of the exact final head: outstanding (second account).
 - Python 3.11 local execution: unavailable on this host; covered by CI matrix.
 - tools/isolation_check.py full run: completed 314/314 (see Tests line). Not run: per-test isolation on Python 3.11 (CI matrix covers whole-suite there).
+
+## Follow-ups beyond N-1..N-5 (explicitly out of this round's scope)
+
+- N-6: shared sink fuzz test (D-5 hostile set per sink) + shared PII/redaction fuzz
+  test (wire-level) + `docs/open-legal-questions.md` (Part VI items not assigned in
+  N-1..N-5; numbered here so they are tracked, not hidden).
+- T-3 clock injection: replace TOTP-window wall-clock waits with an injected clock
+  step across auth-heavy tests; target measured suite <=240s on 1 vCPU.
+- T-6: fold `test_r10_corrective*` module names into component modules after merge.
 
 ## Deviations
 
