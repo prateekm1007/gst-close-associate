@@ -85,6 +85,18 @@ def _migrate_webhook_secrets(c):
     return _migrated
 
 
+def _active_webhook_plaintext_count(c):
+    """Count ACTIVE (non-tombstone) per-firm credentials still stored plaintext."""
+    return c.execute(
+        "SELECT COUNT(*) n FROM firm_webhook_secrets WHERE revoked_at='' AND secret_text!='' AND secret_text NOT LIKE 'enc1:%'").fetchone()["n"]
+
+
+def _webhook_encryption_ready(c):
+    """Production startup verification (P1 §3): a configured 32-byte key AND
+    zero active plaintext credentials remain after startup migration."""
+    return bool(_webhook_encryption_key()) and _active_webhook_plaintext_count(c) == 0
+
+
 def _decrypt_webhook_secret(stored):
     """Resolve stored form: enc1: decrypts (fail-closed '' on error); legacy
     plaintext passes through only as a migration tolerance (rotations rewrite)."""
@@ -4956,10 +4968,7 @@ def main():
     has_demo_users = c.execute("SELECT COUNT(*) n FROM users WHERE email IN (%s)" % ",".join("?" * len(DEMO_PASSWORDS)),
                                tuple(DEMO_PASSWORDS)).fetchone()["n"] > 0
     _migrate_webhook_secrets(c)  # encrypt any legacy plaintext credentials at startup (P1 §3)
-    _wh_ok = True
-    if production:
-        _wh_ok = bool(_webhook_encryption_key()) and c.execute(
-            "SELECT COUNT(*) n FROM firm_webhook_secrets WHERE revoked_at='' AND secret_text!='' AND secret_text NOT LIKE 'enc1:%'").fetchone()["n"] == 0
+    _wh_ok = _webhook_encryption_ready(c) if production else True
     errs = production_gate_errors(production, demo_mode, bool(args.tls_cert and args.tls_key),
                                   os.environ.get("GST_ENCRYPTION_ATTESTED") == "1", has_demo_users,
                                   checkpoint_dir_ok=_checkpoint_dir_probe()[0] if production else True,
