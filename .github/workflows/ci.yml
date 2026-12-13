@@ -75,11 +75,13 @@ jobs:
           import release_check as _rc
           _exp = _json.load(open("branch_protection_export.json", encoding="utf-8"))
           assert _rc.evaluate(_exp) == [], _rc.evaluate(_exp)
-          # F-13: README test count + dependency statement must match reality
+          # F-13/P4: README carries NO hard-coded test count (the collected count
+          # is CI-asserted here, so it can never go stale or need manual updates);
+          # a numeric "<n> tests" claim in README fails this check by design.
           import unittest as _ut
           _count = _ut.TestLoader().discover("tests").countTestCases()
           assert _count >= 254, f"collected test count regressed: {_count}"
-          assert f"{_count} tests" in readme or "254 tests" in readme, "README test count stale"
+          assert not re.search(r"\b\d[\d,]*\s+tests\b", readme), "README must not hard-code a test count (CI collects it)"
           for _dep in ("pypdf", "Pillow", "cryptography"):
               assert _dep in readme, f"README missing dependency {_dep}"
           assert "102 tests" not in readme and "zero installs" not in readme
