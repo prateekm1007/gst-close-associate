@@ -1243,7 +1243,7 @@ CREATE TABLE IF NOT EXISTS recon_runs(id TEXT PRIMARY KEY, firm_id TEXT, job_id 
   data_hash TEXT, created_by TEXT, idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, package_hash TEXT, data_hash TEXT,
   summary_snapshot TEXT, approved_by TEXT, note TEXT, override_used INT DEFAULT 0, invalidated_at TEXT, idem_key TEXT DEFAULT '', created_at TEXT);
-CREATE TABLE IF NOT EXISTS deletion_intents(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, evidence_id TEXT, phase TEXT, error TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS deletion_intents(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, evidence_id TEXT, doc_kind TEXT DEFAULT 'evidence', row_id TEXT DEFAULT '', storage_path TEXT DEFAULT '', phase TEXT, error TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoint TEXT, request_hash TEXT, response_json TEXT,
   created_at TEXT, lease_expires_at TEXT DEFAULT '', heartbeat_at TEXT DEFAULT '', claim_token TEXT DEFAULT '', PRIMARY KEY(firm_id, idem_key, endpoint));
 """
@@ -1252,6 +1252,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoin
 MIGRATIONS = {
     "password_resets": [("ip", "TEXT DEFAULT ''")],
     "idempotency_keys": [("lease_expires_at", "TEXT DEFAULT ''"), ("heartbeat_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
+    "deletion_intents": [("doc_kind", "TEXT DEFAULT 'evidence'"), ("row_id", "TEXT DEFAULT ''"), ("storage_path", "TEXT DEFAULT ''")],
     "destructive_confirmations": [],
     "users": [("password_hash", "TEXT"), ("mfa_secret", "TEXT DEFAULT ''"), ("mfa_enabled", "INT DEFAULT 0"),
               ("mfa_pending_secret", "TEXT DEFAULT ''"), ("mfa_last_counter", "INT DEFAULT 0"),
@@ -1358,6 +1359,8 @@ def migrate(c):
                   " AND status IN ('queued','failed','processing') AND (msg_type IS NULL OR msg_type='message')")
     except Exception:
         pass
+    # Legacy deletion intents (evidence-only era): row_id mirrors evidence_id.
+    c.execute("UPDATE deletion_intents SET row_id=evidence_id WHERE (row_id IS NULL OR row_id='') AND evidence_id!=''")
     c.commit()
 
 
@@ -2263,47 +2266,122 @@ def _job_deletable(c, job):
     return _today_ist() > _job_retention_deadline(c, job)
 
 
-def _purge_one_evidence(c, doc, actor, intent_id=None):
-    """Durable-intent evidence purge (P0): (1) commit a deletion intent BEFORE
-    touching the file; (2) under BEGIN IMMEDIATE re-read the job + statutory
-    dates and recheck deletability, unlink the file, delete the row and mark
-    the intent done — atomically. Filesystem failure leaves the row intact
-    with intent phase='failed' for automatic retry; a statutory extension
-    committed in between cancels the intent and preserves bytes+row.
-    Returns True iff the evidence row+file were purged."""
+def _entry_takeover(c):
+    """Transaction contract for TOP-LEVEL deletion entry points
+    (_delete_job_data, retention_sweep): the entry point owns transaction
+    boundaries. Any implicit transaction the caller left open is committed
+    EXPLICITLY here (documented takeover, never accidental helper commits);
+    afterwards helpers run their own short BEGIN IMMEDIATE transactions.
+    Internal helpers assert no caller transaction is open and never commit
+    or roll back a transaction they do not own (Gate 1)."""
+    if c.in_transaction:
+        c.commit()
+
+
+def _begin_immediate(c):
+    if c.in_transaction:
+        raise RuntimeError("retention helper entered with a caller-owned transaction open (ownership violated)")
+    c.execute("BEGIN IMMEDIATE")
+
+
+def _purge_one_file(c, doc_kind, doc, actor, intent_id=None):
+    """Purge ONE stored file + its metadata row under Gate-1 ownership rules.
+
+    PRECONDITION: no transaction is open on c (asserted). This helper owns
+    its short transactions and NEVER commits/rolls back a caller's.
+
+    Protocol (both file classes: evidence_documents, documents):
+      Phase A (own txn, fresh intents only): re-read job + statutory dates.
+        Missing job -> durable intent phase='failed' (orphan retained
+        fail-closed, file NOT touched). Not deletable -> intent 'cancelled'.
+        Deletable -> intent 'pending_file'. COMMIT (intent durable BEFORE
+        any filesystem effect).
+      Phase B (own txn): BEGIN IMMEDIATE; intent must still exist; re-read
+        job + statutory dates AGAIN. Missing job -> intent 'failed' (orphan,
+        retained; no unlink). Not deletable (extension landed) -> intent
+        'cancelled', file+row preserved. Deletable -> unlink (FileNotFound
+        tolerated = crash-after-unlink retry; other OSError -> rollback,
+        intent 'failed' in a fresh short txn, row intact), delete the
+        metadata row, mark intent 'done', audit — one COMMIT.
+    Crash windows: after A (pending_file + intact file/row -> recovery
+    re-runs B), during B (B rollback; pending_file durable; file may be gone
+    -> recovery B tolerates FileNotFound and finishes the row delete), after
+    B commit (done). Every phase is idempotent under repeated recovery.
+    Returns True iff file+row were purged."""
+    if doc_kind not in ("evidence", "document"):
+        raise ValueError(f"unknown purge doc_kind {doc_kind!r}")
+    _table = "evidence_documents" if doc_kind == "evidence" else "documents"
+    _audit_action = "evidence_retention_expired_deleted" if doc_kind == "evidence" else "document_retention_expired_deleted"
+    if c.in_transaction:
+        raise RuntimeError("_purge_one_file requires no open caller transaction (Gate 1 ownership)")
     _intent_id = intent_id or str(uuid.uuid4())
     if not intent_id:
-        c.execute("INSERT INTO deletion_intents(id,firm_id,job_id,evidence_id,phase,error,created_at,updated_at)"
-                  " VALUES(?,?,?,?, 'pending_file','',datetime('now'),datetime('now'))",
-                  (_intent_id, doc["firm_id"], doc["job_id"], doc["id"]))
-        c.commit()  # intent is durable before any filesystem effect
-    _own_txn = not c.in_transaction
-    if _own_txn:
-        c.execute("BEGIN IMMEDIATE")
-    try:
-        _job_now = c.execute("SELECT * FROM jobs WHERE id=?", (doc["job_id"],)).fetchone()
-        if _job_now:
+        # ---- Phase A: durable intent BEFORE any filesystem effect ----
+        _begin_immediate(c)
+        try:
+            _job_now = c.execute("SELECT * FROM jobs WHERE id=?", (doc["job_id"],)).fetchone()
+            if not _job_now:
+                c.execute("INSERT INTO deletion_intents(id,firm_id,job_id,evidence_id,doc_kind,row_id,storage_path,phase,error,created_at,updated_at)"
+                          " VALUES(?,?,?,?,?,?,?,'failed','orphan: parent job missing at intent check; retained fail-closed',datetime('now'),datetime('now'))",
+                          (_intent_id, doc["firm_id"], doc["job_id"], doc["id"] if doc_kind == "evidence" else "", doc_kind, doc["id"], doc["storage_path"]))
+                c.commit()
+                return False
             try:
                 _still = _job_deletable(c, _job_now)
             except Exception:
                 _still = False  # fail closed on unreadable statutory data
             if not _still:
-                c.execute("UPDATE deletion_intents SET phase='cancelled', error='retention extended after intent',"
-                          " updated_at=datetime('now') WHERE id=?", (_intent_id,))
+                c.execute("INSERT INTO deletion_intents(id,firm_id,job_id,evidence_id,doc_kind,row_id,storage_path,phase,error,created_at,updated_at)"
+                          " VALUES(?,?,?,?,?,?,?,'cancelled','retention protected at intent check',datetime('now'),datetime('now'))",
+                          (_intent_id, doc["firm_id"], doc["job_id"], doc["id"] if doc_kind == "evidence" else "", doc_kind, doc["id"], doc["storage_path"]))
                 c.commit()
                 return False
+            c.execute("INSERT INTO deletion_intents(id,firm_id,job_id,evidence_id,doc_kind,row_id,storage_path,phase,error,created_at,updated_at)"
+                      " VALUES(?,?,?,?,?,?,?,'pending_file','',datetime('now'),datetime('now'))",
+                      (_intent_id, doc["firm_id"], doc["job_id"], doc["id"] if doc_kind == "evidence" else "", doc_kind, doc["id"], doc["storage_path"]))
+            c.commit()  # intent durable BEFORE unlink; lock released, Phase B rechecks
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            return False  # no durable intent -> no file was touched; safe to retry fresh
+    # ---- Phase B: locked recheck + unlink + row delete + intent done ----
+    _begin_immediate(c)
+    try:
+        _intent_now = c.execute("SELECT * FROM deletion_intents WHERE id=?", (_intent_id,)).fetchone()
+        if not _intent_now:
+            c.rollback()
+            return False  # no durable intent -> fail closed, nothing deleted
+        _job_now = c.execute("SELECT * FROM jobs WHERE id=?", (doc["job_id"],)).fetchone()
+        if not _job_now:
+            c.execute("UPDATE deletion_intents SET phase='failed', error='orphan: parent job missing at final locked check; retained fail-closed',"
+                      " updated_at=datetime('now') WHERE id=?", (_intent_id,))
+            c.commit()
+            return False
+        try:
+            _still = _job_deletable(c, _job_now)
+        except Exception:
+            _still = False
+        if not _still:
+            c.execute("UPDATE deletion_intents SET phase='cancelled', error='retention extended before final locked check',"
+                      " updated_at=datetime('now') WHERE id=?", (_intent_id,))
+            c.commit()
+            return False
         try:
             os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
         except FileNotFoundError:
-            pass  # crash after unlink in a previous attempt: row delete is the remaining step
+            pass  # crash after unlink in a previous attempt: finish row+intent
         except OSError as _ex:
+            c.rollback()  # Phase-B txn undone; durable pending_file intent remains
+            _begin_immediate(c)
             c.execute("UPDATE deletion_intents SET phase='failed', error=?, updated_at=datetime('now') WHERE id=?",
                       (str(_ex)[:200], _intent_id))
             c.commit()
-            return False  # evidence ROW intact; intent retries next sweep
-        c.execute("DELETE FROM evidence_documents WHERE id=?", (doc["id"],))
+            return False  # metadata ROW intact; intent failed -> automatic retry
+        c.execute(f"DELETE FROM {_table} WHERE id=?", (doc["id"],))
         c.execute("UPDATE deletion_intents SET phase='done', error='', updated_at=datetime('now') WHERE id=?", (_intent_id,))
-        audit(c, doc["firm_id"], doc["job_id"], actor, "evidence_retention_expired_deleted", f"doc={doc['id']} intent={_intent_id}")
+        audit(c, doc["firm_id"], doc["job_id"], actor, _audit_action, f"doc={doc['id']} intent={_intent_id}")
         c.commit()
         return True
     except Exception:
@@ -2312,6 +2390,7 @@ def _purge_one_evidence(c, doc, actor, intent_id=None):
         except Exception:
             pass
         try:
+            _begin_immediate(c)
             c.execute("UPDATE deletion_intents SET phase='failed', error='purge error', updated_at=datetime('now') WHERE id=?", (_intent_id,))
             c.commit()
         except Exception:
@@ -2319,64 +2398,97 @@ def _purge_one_evidence(c, doc, actor, intent_id=None):
         return False
 
 
+def _purge_one_evidence(c, doc, actor, intent_id=None):
+    """Backward-compatible alias (evidence class of _purge_one_file)."""
+    return _purge_one_file(c, "evidence", doc, actor, intent_id=intent_id)
+
+
 def _recover_deletion_intents(c, actor="system:retention"):
-    """Retry incomplete evidence deletions (crash/fs-failure recovery, P0):
-    pending_file/failed intents whose evidence row still exists are re-driven
-    through the same recheck-and-delete path; resolved intents are closed."""
+    """Retry incomplete file deletions (crash/fs-failure recovery, Gate 1):
+    pending_file/failed intents whose metadata row still exists are re-driven
+    through Phase B (locked recheck; orphan intents fail closed retained);
+    intents whose row is already gone are closed 'done' idempotently."""
+    if c.in_transaction:
+        raise RuntimeError("_recover_deletion_intents requires no open caller transaction")
     _recovered = 0
     for _intent in [dict(r) for r in c.execute(
             "SELECT * FROM deletion_intents WHERE phase IN ('pending_file','failed') ORDER BY created_at")]:
-        _doc = c.execute("SELECT * FROM evidence_documents WHERE id=?", (_intent["evidence_id"],)).fetchone()
-        if not _doc:
+        _kind = _intent.get("doc_kind") or "evidence"
+        _table = "evidence_documents" if _kind == "evidence" else "documents"
+        _row_id = _intent.get("row_id") or _intent.get("evidence_id") or ""
+        _row = c.execute(f"SELECT * FROM {_table} WHERE id=?", (_row_id,)).fetchone() if _row_id else None
+        if not _row:
+            _begin_immediate(c)
             c.execute("UPDATE deletion_intents SET phase='done', updated_at=datetime('now') WHERE id=?", (_intent["id"],))
             c.commit()
             _recovered += 1
             continue
-        if _purge_one_evidence(c, dict(_doc), actor, intent_id=_intent["id"]):
+        if _purge_one_file(c, _kind, dict(_row), actor, intent_id=_intent["id"]):
             _recovered += 1
     return _recovered
 
 
 def _delete_job_data(c, firm_id, job_id):
-    """Cascade-delete a job's data INCLUDING evidence files and AI records (R4 s.8).
-    Retention guard runs under BEGIN IMMEDIATE (P0 serialization with statutory
-    date writes); evidence files purge via durable intents before rows go."""
-    _own_txn = not c.in_transaction
-    if _own_txn:
-        c.execute("BEGIN IMMEDIATE")
+    """Cascade-delete a job's data INCLUDING evidence files, imported
+    originals and AI records. Gate-1 transaction ownership: this ENTRY POINT
+    owns boundaries (_entry_takeover commits any caller implicit txn
+    explicitly); file purges run Phase A/B short transactions with a locked
+    recheck immediately before each unlink; the final metadata deletion runs
+    in ONE BEGIN IMMEDIATE transaction that re-reads the job + statutory
+    dates and verifies zero file rows remain. Any incomplete file purge
+    aborts the whole job deletion (metadata intact, intents retry)."""
+    _entry_takeover(c)
+    # Step 1: under-lock eligibility check (check-only txn, released before
+    # any filesystem effect; every later destructive step rechecks afresh).
+    _begin_immediate(c)
     _job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
     if not _job:
-        if _own_txn:
-            c.rollback()
+        c.rollback()
         raise RetentionError(f"job {job_id} not found for firm; deletion refused (no orphan bypass)")
     if not _job_deletable(c, _job):
         _deadline = _job_retention_deadline(c, _job)
-        if _own_txn:
-            c.rollback()
+        c.rollback()
         raise RetentionError(f"job {job_id} is within its statutory retention window (deadline {_deadline})")
-    _docs = [dict(r) for r in c.execute("SELECT * FROM evidence_documents WHERE job_id=?", (job_id,))]
-    for _doc in _docs:
-        if not _purge_one_evidence(c, _doc, "system:retention"):
-            raise RetentionError(f"evidence purge incomplete for job {job_id} (doc {_doc['id']}); deletion aborted, retry scheduled via intents")
-    for doc in c.execute("SELECT storage_path FROM documents WHERE job_id=? AND storage_path!=''", (job_id,)):
-        try:
-            os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
-        except Exception:
-            pass
+    c.commit()
+    # Step 2: evidence files (durable intents, locked recheck per file).
+    for _doc in [dict(r) for r in c.execute("SELECT * FROM evidence_documents WHERE job_id=?", (job_id,))]:
+        if not _purge_one_file(c, "evidence", _doc, "system:retention"):
+            raise RetentionError(f"evidence purge incomplete for job {job_id} (doc {_doc['id']}); deletion aborted, metadata retained, retry via durable intents")
+    # Step 3: imported originals (documents.storage_path) — same protocol;
+    # unlink failures are NEVER swallowed here.
+    for _doc in [dict(r) for r in c.execute("SELECT * FROM documents WHERE job_id=? AND storage_path!=''", (job_id,))]:
+        if not _purge_one_file(c, "document", _doc, "system:retention"):
+            raise RetentionError(f"imported-original purge incomplete for job {job_id} (doc {_doc['id']}); deletion aborted, metadata retained, retry via durable intents")
+    # Step 4: final metadata deletion — ONE locked transaction, fresh
+    # re-read + recheck, and proof no file rows remain before any row goes.
+    _begin_immediate(c)
+    _job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
+    if not _job:
+        c.rollback()
+        raise RetentionError(f"job {job_id} missing at final deletion check; deletion aborted (no orphan bypass)")
+    if not _job_deletable(c, _job):
+        _deadline = _job_retention_deadline(c, _job)
+        c.rollback()
+        raise RetentionError(f"job {job_id} became retention-protected before final deletion check (deadline {_deadline}); all metadata retained")
+    _rem_ev = c.execute("SELECT COUNT(*) n FROM evidence_documents WHERE job_id=?", (job_id,)).fetchone()["n"]
+    _rem_doc = c.execute("SELECT COUNT(*) n FROM documents WHERE job_id=? AND storage_path!=''", (job_id,)).fetchone()["n"]
+    if _rem_ev or _rem_doc:
+        c.rollback()
+        raise RetentionError(f"file purge incomplete at final deletion check for job {job_id} (evidence={_rem_ev} originals={_rem_doc}); deletion aborted, metadata retained")
     for t in ("evidence_documents", "ai_decisions", "timing_events", "invoices", "documents", "exceptions",
               "communications", "recon_results", "summaries", "recon_runs", "approvals"):
         c.execute(f"DELETE FROM {t} WHERE job_id=?", (job_id,))
     c.execute("DELETE FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id))
-    if _own_txn:
-        c.commit()
+    c.commit()
 
 
 def retention_sweep(c, actor="system:retention"):
-    """Scheduled retention (R10 §1 + P0 race-safety): recover incomplete
-    deletions first, then purge only past statutory deadlines. The deletable
-    cache is a hint only — every evidence deletion rechecks under
-    BEGIN IMMEDIATE inside _purge_one_evidence, serialized against
-    statutory-date writes. Idempotent and audited."""
+    """Scheduled retention: recover incomplete deletions first, then purge
+    only past statutory deadlines. Entry point owns transaction boundaries
+    (_entry_takeover); the deletable cache is a hint only — every file
+    deletion rechecks under BEGIN IMMEDIATE inside _purge_one_file (Phases
+    A/B), serialized against statutory-date writes. Idempotent and audited."""
+    _entry_takeover(c)
     _recover_deletion_intents(c, actor)
     ev_deleted = purged = skipped = 0
     deletable_jobs = {}
@@ -2388,9 +2500,9 @@ def retention_sweep(c, actor="system:retention"):
     for doc in [dict(r) for r in c.execute("SELECT * FROM evidence_documents WHERE retention_until!=''")]:
         if not deletable_jobs.get(doc["job_id"], False):
             continue  # parent job still statutorily protected - doc (and file) survive
-        if _purge_one_evidence(c, doc, actor):
+        if _purge_one_file(c, "evidence", doc, actor):
             ev_deleted += 1
-    for job in c.execute("SELECT * FROM jobs WHERE status='closed'"):
+    for job in [dict(r) for r in c.execute("SELECT * FROM jobs WHERE status='closed'")]:
         if not deletable_jobs.get(job["id"], False):
             skipped += 1
             continue
@@ -2401,7 +2513,8 @@ def retention_sweep(c, actor="system:retention"):
             continue
         audit(c, job["firm_id"], None, actor, "retention_purge_closed_job", f"job={job['id']}")
         purged += 1
-    c.commit()
+    if c.in_transaction:
+        c.commit()  # persist sweep audit rows (entry-owned boundary)
     return {"evidence_deleted": ev_deleted, "closed_jobs_purged": purged, "protected_jobs_retained": skipped}
 
 
@@ -3573,11 +3686,19 @@ class Handler(BaseHTTPRequestHandler):
                                          "totp": data.get("second_ca_totp") or "",
                                          "recovery_code": data.get("second_ca_recovery_code") or ""}):
                         return self.send_json({"error": "bulk purge (>10 jobs) requires a distinct second CA approval with step-up", "code": "DUAL_APPROVAL_REQUIRED"}, 403)
+                _purged_jobs, _incomplete_jobs = [], []
                 for jid in jobs:
-                    _delete_job_data(c, firm, jid)
-                audit(c, firm, None, actor, "retention_purge_closed_jobs", f"before={before} purged={len(jobs)} skipped_retention={_skipped}")
+                    try:
+                        _delete_job_data(c, firm, jid)
+                        _purged_jobs.append(jid)
+                    except RetentionError:
+                        # Gate 1: incomplete file purge (or a statutory extension
+                        # landing mid-purge) aborts THIS job only; its metadata
+                        # is retained and durable intents retry on the next sweep.
+                        _incomplete_jobs.append(jid)
+                audit(c, firm, None, actor, "retention_purge_closed_jobs", f"before={before} purged={len(_purged_jobs)} incomplete={len(_incomplete_jobs)} skipped_retention={_skipped}")
                 c.commit()
-                return self.send_json({"purged": len(jobs), "skipped_retention": _skipped})
+                return self.send_json({"purged": len(_purged_jobs), "skipped_retention": _skipped, "incomplete_jobs": _incomplete_jobs})
 
             if parts == ["api", "comms", "process-queue"]:
                 return self._process_queue(c, user, data)
@@ -4807,7 +4928,17 @@ class Handler(BaseHTTPRequestHandler):
                                            "reason": "statutory retention still protects records; client archived not destroyed"})
                 jobs = [r["id"] for r in _job_rows]
                 for jid in jobs:
-                    _delete_job_data(c, user["firm_id"], jid)
+                    try:
+                        _delete_job_data(c, user["firm_id"], jid)
+                    except RetentionError as _rex:
+                        # Gate 1: never delete the client (or further jobs) when a
+                        # file purge is incomplete or retention re-protects a job;
+                        # client + all remaining records are retained for retry.
+                        audit(c, user["firm_id"], None, f"{user['name']} <{user['email']}>", "client_delete_incomplete_file_purge",
+                              f"client={cid} aborted_job={jid} detail={str(_rex)[:160]}")
+                        c.commit()
+                        return self.send_json({"error": f"client deletion aborted: {str(_rex)[:220]} Client and records retained; deletion intents retry automatically.",
+                                               "code": "CLIENT_DELETE_INCOMPLETE", "job_id": jid}, 409)
                 c.execute("DELETE FROM user_clients WHERE client_id=?", (cid,))
                 c.execute("DELETE FROM clients WHERE id=?", (cid,))
                 audit(c, user["firm_id"], None, f"{user['name']} <{user['email']}>", "client_deleted", cid)
