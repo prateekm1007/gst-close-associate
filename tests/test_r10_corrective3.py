@@ -388,7 +388,8 @@ class TestCorrective3API(unittest.TestCase):
         endpoint = f"job:{job}:request-documents"
         req_hash = server.sha256_hex(json.dumps({"channel": "whatsapp"}, sort_keys=True, default=str) + endpoint)
         c = server.conn()
-        c.execute("INSERT INTO idempotency_keys VALUES('firm-sharma','crash2-key',?,?,?,datetime('now','-1 hour'))",
+        c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at,lease_expires_at,heartbeat_at)"
+                  " VALUES('firm-sharma','crash2-key',?,?,?,datetime('now','-1 hour'),'2001-01-01','2001-01-01')",
                   (endpoint, req_hash, ""))
         c.commit(); c.close()
         code, data = self.ca.call("POST", f"/api/jobs/{job}/request-documents", {"channel": "whatsapp"},

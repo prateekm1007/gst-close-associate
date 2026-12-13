@@ -416,13 +416,26 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         return_filing_date, claim_period, books, is_qrmp=is_qrmp, buyer_state=buyer_state)
     if filing_date_basis and _claim_date is not None:
         _filing_basis = filing_date_basis
+    # Actual RETURN period interval for s.16(6) (corrective §3): monthly filers
+    # claim by calendar month; QRMP filers file GSTR-3B QUARTERLY (M3 job), so
+    # the return period is the whole quarter containing the claim month.
+    # Missing/malformed period -> (None, None) -> fail closed in 16(6).
     _claim_period_start = None
+    _claim_period_end = None
     _cp = str(claim_period or "")[:7]
     if _cp and len(_cp) == 7 and _cp[4] == "-":
         try:
-            _claim_period_start = date(int(_cp[:4]), int(_cp[5:7]), 1)
+            _cy2, _cm2 = int(_cp[:4]), int(_cp[5:7])
+            if is_qrmp:
+                _qm = ((_cm2 - 1) // 3) * 3 + 1
+                _claim_period_start = date(_cy2, _qm, 1)
+                _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 3), -1)
+            else:
+                _claim_period_start = date(_cy2, _cm2, 1)
+                _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 1), -1)
         except Exception:
             _claim_period_start = None
+            _claim_period_end = None
     prior_claimed_keys = set(prior_claimed_keys or set()) | set(prior_period_keys or set())
     prior_book_keys = set(prior_book_keys or set())
     prior_portal_keys = set(prior_portal_keys or set())  # informational only - never a blocker
@@ -681,8 +694,7 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 # Fail closed (corrective §4): a missing/malformed claim period can
                 # NEVER satisfy the period-overlap test by default.
                 _period_overlaps = False
-                if _claim_period_start is not None and _eff and _rev:
-                    _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 1), -1)
+                if _claim_period_start is not None and _claim_period_end is not None and _eff and _rev:
                     _period_overlaps = _claim_period_start <= _rev and _claim_period_end >= _eff
                 _in_w_ii = bool(_rev and _invoice_in_period and _period_overlaps
                                 and _rev <= _claim_date <= _w_ii_end)

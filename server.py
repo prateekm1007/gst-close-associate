@@ -11,7 +11,7 @@ Demo users (seeded, change before any real deployment):
   staff@sharmaca.in / Staff@12345 (staff; assigned Acme + Verde only)
   ca@patelassociates.in / PatelCA@123 (CA, Patel Associates)
 """
-import argparse, base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, ssl, struct, sys, time, urllib.error, urllib.request, uuid
+import argparse, base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, ssl, struct, sys, threading, time, urllib.error, urllib.request, uuid
 
 # Provider-independent communications config (Rule 7). Empty URL/secret means
 # "no provider configured": messages stay queued, honestly undelivered.
@@ -39,6 +39,42 @@ def _is_production_mode():
     also honours GST_ENV=production) OR the env var alone. Every production
     gate (startup, webhook fallback, provider HTTPS) reads this one helper."""
     return bool(PRODUCTION_MODE) or os.environ.get("GST_ENV") == "production"
+
+
+def _provider_scheme(url):
+    """Parsed URL scheme, lower-cased (corrective §1: scheme checks must be
+    case-insensitive — 'HTTP://...' is cleartext HTTP, not HTTPS)."""
+    try:
+        from urllib.parse import urlsplit
+        return urlsplit(str(url or "")).scheme.lower()
+    except Exception:
+        return ""
+
+
+def _provider_deliverable(url):
+    """Provider URL usable for delivery in the current mode: parsed scheme must
+    be https in production, http/https otherwise; invalid/unsupported rejected."""
+    sch = _provider_scheme(url)
+    if _is_production_mode():
+        return sch == "https"
+    return sch in ("http", "https")
+
+
+class _NoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse https->http redirect downgrades (corrective §1): a redirect
+    response (None here) makes urllib raise, failing the delivery closed
+    instead of silently resending the (decrypted) payload over cleartext."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            from urllib.parse import urlsplit
+            _old = urlsplit(req.full_url).scheme.lower()
+            _new = urlsplit(newurl).scheme.lower()
+        except Exception:
+            return None
+        if _old == "https" and _new != "https":
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class WebhookClaimUnavailable(Exception):
@@ -241,38 +277,155 @@ class IdempotencyUnavailable(Exception):
     request BEFORE any side effect (R10 corrective §13)."""
 
 
-def _idem_reconcile(c, firm_id, key, endpoint):
-    """Reconcile a stale pending claim against already-committed side effects
-    (R10 corrective §9). For request-documents, the communication row carries
-    the idempotency key as its event_id: if it exists, the original operation
-    DID commit before the crash — reconstruct its response instead of
-    re-executing (which would duplicate the message). Returns a response dict
-    or None when no committed side effect is found (safe to reclaim)."""
-    if not endpoint.endswith(":request-documents"):
+IDM_LEASE_SECONDS = 120
+IDM_HEARTBEAT_SECONDS = 30
+
+
+def _idem_now_s():
+    return utcnow().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _idem_parse_ts(v):
+    try:
+        return datetime.strptime(str(v)[:19], "%Y-%m-%d %H:%M:%S")
+    except Exception:
         return None
+
+
+def _idem_reconcile(c, firm_id, key, endpoint, data=None, claimed_at=""):
+    """Reconcile a lease-expired pending claim against already-committed side
+    effects, per job action (R10 corrective §2). Returns a reconstructed
+    response dict when the original operation provably committed, else None.
+    Actions without a reconciler return None AND are not reclaimable (see
+    _idem_action_reclaimable) — the caller keeps them pending fail-closed."""
     _parts = endpoint.split(":")
     if len(_parts) != 3:
         return None
     _jid = _parts[1]
-    _comm = c.execute("SELECT * FROM communications WHERE firm_id=? AND job_id=? AND event_id=? AND direction='out'"
-                      " ORDER BY created_at DESC LIMIT 1", (firm_id, _jid, key)).fetchone()
-    if not _comm:
+    _action = _parts[2]
+    _data = data or {}
+    _job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (_jid, firm_id)).fetchone()
+    if _action == "request-documents":
+        _comm = c.execute("SELECT * FROM communications WHERE firm_id=? AND job_id=? AND event_id=? AND direction='out'"
+                          " ORDER BY created_at DESC LIMIT 1", (firm_id, _jid, key)).fetchone()
+        if not _comm:
+            return None
+        return {"sent": False, "queued": True,
+                "delivered": _comm["status"] in ("delivered", "provider_accepted"),
+                "channel": _comm["channel"], "to": _comm["to_addr"], "body": _comm["body"],
+                "status": _job["status"] if _job else None, "reconciled": True}
+    if _action == "client-reply":
+        _ev = str(_data.get("event_id") or "")
+        if not _ev:
+            return None
+        _comm = c.execute("SELECT * FROM communications WHERE firm_id=? AND job_id=? AND event_id=? ORDER BY created_at DESC LIMIT 1",
+                          (firm_id, _jid, _ev)).fetchone()
+        if not _comm:
+            return None
+        _n = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status='awaiting_verification'", (_jid,)).fetchone()["n"]
+        return {"awaiting_verification": _n, "resolved": 0, "evidence_ref": _data.get("evidence_ref", ""),
+                "status": _job["status"] if _job else None, "reconciled": True}
+    if _action in ("upload", "evidence", "exceptions"):
+        _raw = None
+        if _data.get("content_base64"):
+            try:
+                _raw = base64.b64decode(_data["content_base64"], validate=True)
+            except Exception:
+                _raw = None
+        _hashes = set()
+        if _raw is not None:
+            _hashes.add(hashlib.sha256(_raw).hexdigest())
+        if _data.get("content_text"):
+            _hashes.add(hashlib.sha256(str(_data["content_text"]).encode()).hexdigest())
+        if not _hashes:
+            return None
+        _ph = ",".join("?" * len(_hashes))
+        if _action == "upload":
+            _doc = c.execute(f"SELECT * FROM documents WHERE job_id=? AND firm_id=? AND content_hash IN ({_ph}) ORDER BY created_at DESC LIMIT 1",
+                             (_jid, firm_id, *sorted(_hashes))).fetchone()
+            if not _doc:
+                return None
+            _n = c.execute("SELECT COUNT(*) n FROM invoices WHERE document_id=?", (_doc["id"],)).fetchone()["n"]
+            _srow = c.execute("SELECT summary FROM summaries WHERE job_id=?", (_jid,)).fetchone()
+            try:
+                _summary = json.loads(_srow["summary"]) if _srow else {}
+            except Exception:
+                _summary = {}
+            return {"rows": _n, "summary": _summary, "status": _job["status"] if _job else None,
+                    "document_id": _doc["id"], "reconciled": True}
+        _doc = c.execute(f"SELECT * FROM evidence_documents WHERE job_id=? AND firm_id=? AND sha256 IN ({_ph}) ORDER BY created_at DESC LIMIT 1",
+                         (_jid, firm_id, *sorted(_hashes))).fetchone()
+        if not _doc:
+            return None
+        return {"evidence_id": _doc["id"], "sha256": _doc["sha256"], "version": _doc["version"], "reconciled": True}
+    if _action == "approve":
+        _ap = c.execute("SELECT * FROM approvals WHERE job_id=? AND firm_id=? AND created_at>=? ORDER BY created_at DESC LIMIT 1",
+                        (_jid, firm_id, claimed_at)).fetchone()
+        if not _ap:
+            return None
+        return {"approved": True, "status": "approved", "package_hash": _ap["package_hash"],
+                "blocking_overridden": _ap["override_used"], "reconciled": True}
+    if _action == "record-filing":
+        if _job and _job["filing_ack"] and _job["status"] in ("filed", "closed"):
+            return {"filed_recorded": True, "acknowledgement": _job["filing_ack"], "status": "filed",
+                    "note": "Acknowledgement recorded; this does not by itself prove portal submission.",
+                    "reconciled": True}
         return None
-    _job = c.execute("SELECT status FROM jobs WHERE id=? AND firm_id=?", (_jid, firm_id)).fetchone()
-    return {"sent": False, "queued": True,
-            "delivered": _comm["status"] in ("delivered", "provider_accepted"),
-            "channel": _comm["channel"], "to": _comm["to_addr"], "body": _comm["body"],
-            "status": _job["status"] if _job else None, "reconciled": True}
+    if _action == "close":
+        if _job and _job["status"] == "closed":
+            return {"closed": True, "status": "closed", "reconciled": True}
+        return None
+    if _action == "resolve-exception":
+        _eid = _data.get("exception_id") or ""
+        if not _eid:
+            return None
+        _ex = c.execute("SELECT * FROM exceptions WHERE id=? AND job_id=?", (_eid, _jid)).fetchone()
+        if _ex and _ex["status"] == "resolved" and str(_ex["resolved_at"] or "") >= claimed_at:
+            return {"resolved": True, "status": _job["status"] if _job else None, "reconciled": True}
+        return None
+    if _action in ("run-reconciliation", "retry-reconciliation"):
+        _run = c.execute("SELECT * FROM recon_runs WHERE job_id=? AND firm_id=? AND created_at>=? ORDER BY created_at DESC LIMIT 1",
+                         (_jid, firm_id, claimed_at)).fetchone()
+        if not _run:
+            return None
+        try:
+            _summary = json.loads(_run["summary"] or "{}")
+        except Exception:
+            _summary = {}
+        return {"summary": _summary, "status": _job["status"] if _job else None, "reconciled": True}
+    return None
 
 
-def _idem_claim(c, firm_id, key, endpoint, req_hash):
-    """Durable idempotency claim (R10 corrective §13). BEFORE any handler side
-    effect, atomically persist a placeholder row (response_json='') and commit.
-    Returns ('claimed', None) | ('replay', row) | ('pending', row) | ('conflict', row).
-    A fresh pending row means an identical request is in-flight (or crashed after
-    committing side effects): never re-execute. Stale pending rows (>10 min,
-    process-interruption recovery) are reclaimed. Transient DB locks are retried;
-    persistent failure raises IdempotencyUnavailable."""
+def _idem_action_reclaimable(endpoint, data):
+    """Whether an expired-lease placeholder with NO reconciled side effect may
+    be reclaimed for re-execution (corrective §2). Only actions with a proven
+    reconciler (above) qualify; anything else stays pending fail-closed."""
+    _parts = endpoint.split(":")
+    if len(_parts) != 3:
+        return False
+    _action = _parts[2]
+    _data = data or {}
+    if _action in ("request-documents", "approve", "record-filing", "close",
+                   "run-reconciliation", "retry-reconciliation"):
+        return True
+    if _action == "upload":
+        return bool(_data.get("content_text") or _data.get("content_base64"))
+    if _action in ("evidence", "exceptions"):
+        return bool(_data.get("content_base64"))  # upload sub-actions only; verify/reply not reclaimable
+    if _action == "client-reply":
+        return bool(_data.get("event_id"))
+    if _action == "resolve-exception":
+        return bool(_data.get("exception_id"))
+    return False
+
+
+def _idem_claim(c, firm_id, key, endpoint, req_hash, data=None):
+    """Durable lease-based idempotency claim (R10 corrective §2). A placeholder
+    is committed BEFORE side effects with a lease + heartbeat. Live leases are
+    never reclaimed regardless of age (long-running operations heartbeat).
+    Expired leases are reconciled per action: committed side effects replay;
+    proven-absent side effects on reclaimable actions reclaim; everything else
+    stays pending fail-closed. Returns (kind, row_or_response)."""
     for _attempt in range(6):
         try:
             row = c.execute("SELECT * FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
@@ -282,25 +435,27 @@ def _idem_claim(c, firm_id, key, endpoint, req_hash):
                     return "conflict", row
                 if row["response_json"]:
                     return "replay", row
-                try:
-                    _age = (utcnow() - datetime.strptime(row["created_at"][:19], "%Y-%m-%d %H:%M:%S")).total_seconds()
-                except Exception:
-                    _age = 0
-                if _age < 600:
-                    return "pending", row
-                # Stale reclaim is only safe after reconciling the original
-                # operation (corrective §9): if its side effect already committed
-                # (e.g. request-documents queued a communication under this key
-                # before a crash), replay that outcome instead of re-executing.
-                _recon = _idem_reconcile(c, firm_id, key, endpoint)
+                _now = utcnow()
+                _lease = _idem_parse_ts(row["lease_expires_at"]) if "lease_expires_at" in row.keys() else None
+                if _lease is not None and _lease > _now:
+                    return "pending", row  # live lease (hartbeat keeps it extended)
+                if _lease is None:
+                    _created = _idem_parse_ts(row["created_at"])
+                    if _created is not None and (_now - _created).total_seconds() < 600:
+                        return "pending", row  # legacy rows: pre-lease grace window
+                _recon = _idem_reconcile(c, firm_id, key, endpoint, data, str(row["created_at"] or ""))
                 if _recon is not None:
                     return "reconciled", _recon
+                if not _idem_action_reclaimable(endpoint, data):
+                    return "pending", row  # fail closed: never blindly reclaim
                 c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
                           (firm_id, key, endpoint))
                 c.commit()
                 continue
-            c.execute("INSERT INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
-                      (firm_id, key, endpoint, req_hash, ""))
+            _lease_s = (utcnow() + timedelta(seconds=IDM_LEASE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+            c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at,lease_expires_at,heartbeat_at)"
+                      " VALUES(?,?,?,?,?,datetime('now'),?,datetime('now'))",
+                      (firm_id, key, endpoint, req_hash, "", _lease_s))
             c.commit()
             return "claimed", None
         except sqlite3.OperationalError:
@@ -313,6 +468,29 @@ def _idem_claim(c, firm_id, key, endpoint, req_hash):
     raise IdempotencyUnavailable("idempotency store busy after retries")
 
 
+def _idem_start_heartbeat(firm_id, key, endpoint):
+    """Keep a live claim's lease extended until the handler finishes, so a
+    legitimate long-running operation is never mistaken for a crashed one."""
+    _stop = threading.Event()
+
+    def _run():
+        while not _stop.wait(IDM_HEARTBEAT_SECONDS):
+            try:
+                _hc = conn()
+                _lease_s = (utcnow() + timedelta(seconds=IDM_LEASE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
+                _hc.execute("UPDATE idempotency_keys SET lease_expires_at=?, heartbeat_at=datetime('now')"
+                            " WHERE firm_id=? AND idem_key=? AND endpoint=? AND response_json=''",
+                            (_lease_s, firm_id, key, endpoint))
+                _hc.commit()
+                _hc.close()
+            except Exception:
+                pass
+
+    _t = threading.Thread(target=_run, daemon=True)
+    _t.start()
+    return _stop
+
+
 def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json):
     """Record the captured response into the claimed placeholder row. Retries
     transient locks; returns True on success. On ultimate failure the caller
@@ -322,7 +500,8 @@ def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json):
             cur = c.execute("UPDATE idempotency_keys SET response_json=? WHERE firm_id=? AND idem_key=? AND endpoint=?",
                             (resp_json, firm_id, key, endpoint))
             if not cur.rowcount:
-                c.execute("INSERT INTO idempotency_keys VALUES(?,?,?,?,?,datetime('now'))",
+                c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at)"
+                          " VALUES(?,?,?,?,?,datetime('now'))",
                           (firm_id, key, endpoint, req_hash, resp_json))
             c.commit()
             return True
@@ -918,12 +1097,13 @@ CREATE TABLE IF NOT EXISTS recon_runs(id TEXT PRIMARY KEY, firm_id TEXT, job_id 
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, package_hash TEXT, data_hash TEXT,
   summary_snapshot TEXT, approved_by TEXT, note TEXT, override_used INT DEFAULT 0, invalidated_at TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoint TEXT, request_hash TEXT, response_json TEXT,
-  created_at TEXT, PRIMARY KEY(firm_id, idem_key, endpoint));
+  created_at TEXT, lease_expires_at TEXT DEFAULT '', heartbeat_at TEXT DEFAULT '', PRIMARY KEY(firm_id, idem_key, endpoint));
 """
 
 # columns added by R1 to pre-existing demo DBs (fresh DBs get them from SCHEMA)
 MIGRATIONS = {
     "password_resets": [("ip", "TEXT DEFAULT ''")],
+    "idempotency_keys": [("lease_expires_at", "TEXT DEFAULT ''"), ("heartbeat_at", "TEXT DEFAULT ''")],
     "destructive_confirmations": [],
     "users": [("password_hash", "TEXT"), ("mfa_secret", "TEXT DEFAULT ''"), ("mfa_enabled", "INT DEFAULT 0"),
               ("mfa_pending_secret", "TEXT DEFAULT ''"), ("mfa_last_counter", "INT DEFAULT 0"),
@@ -2192,13 +2372,14 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
             c.execute("UPDATE communications SET status='queued', claim_token='', claimed_at='' WHERE id=?", (m["id"],))
             c.commit()
             continue
-        if _is_production_mode() and url.startswith("http://"):
+        if not _provider_deliverable(url):
             # Never send decrypted reset payloads (or any comms) over cleartext
-            # in production (corrective §6): fail closed, nothing dispatched.
+            # or an unsupported scheme in production (corrective §1, parsed
+            # case-insensitive scheme): fail closed, nothing dispatched.
             attempts = (m["attempts"] or 0) + 1
             new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
             c.execute("UPDATE communications SET status=?, attempts=?, claim_token='',"
-                      " last_error='production provider delivery requires HTTPS; refused HTTP' WHERE id=?",
+                      " last_error='production provider delivery requires HTTPS; refused non-HTTPS/invalid scheme' WHERE id=?",
                       (new_status, attempts, m["id"]))
             audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
                   "production HTTPS required for provider delivery; nothing sent")
@@ -2235,7 +2416,7 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
                                      headers={"Content-Type": "application/json", "X-Signature": sig,
                                               "Idempotency-Key": m["id"]})  # stable across retries: provider dedupes
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.build_opener(_NoDowngradeRedirectHandler()).open(req, timeout=5) as resp:
                 resp_body = resp.read().decode(errors="ignore")
                 try:
                     parsed = json.loads(resp_body or "{}")
@@ -3086,7 +3267,7 @@ class Handler(BaseHTTPRequestHandler):
                 if idem_key:
                     req_hash = sha256_hex(json.dumps(data, sort_keys=True, default=str) + endpoint)
                     try:
-                        _idem_kind, _idem_row = _idem_claim(c, firm, idem_key, endpoint, req_hash)
+                        _idem_kind, _idem_row = _idem_claim(c, firm, idem_key, endpoint, req_hash, data=data)
                     except IdempotencyUnavailable:
                         # Fail BEFORE any side effect; nothing was executed, safe to retry.
                         return self.send_json({"error": "idempotency store unavailable; no side effects were executed, safe to retry",
@@ -3106,6 +3287,7 @@ class Handler(BaseHTTPRequestHandler):
                         _idem_complete(c, firm, idem_key, endpoint, req_hash, json.dumps(_idem_row))
                         return self.send_json(_idem_row)
                     self._idem_spec = (firm, idem_key, endpoint, req_hash)
+                    self._idem_hb_stop = _idem_start_heartbeat(firm, idem_key, endpoint)
 
                 # D-19 terminal-state guard: no endpoint may mutate a closed job,
                 # and a filed job may only be closed. (Reads/package unaffected.)
@@ -3767,6 +3949,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"closed": True, "status": "closed"})
             return self.send_json({"error": "not found"}, 404)
         finally:
+            _hb = getattr(self, "_idem_hb_stop", None)
+            if _hb is not None:
+                _hb.set()
+                self._idem_hb_stop = None
             if getattr(self, "_idem_spec", None) and getattr(self, "_captured", None) and not getattr(self, "_idem_replay", False):
                 # The placeholder claim already prevents any re-execution; record the
                 # completed response into it (retried on transient locks). Ultimate
@@ -3815,9 +4001,7 @@ class Handler(BaseHTTPRequestHandler):
                 # alone is not enough — a usable email provider (URL + secret, and
                 # HTTPS in production) must exist before issuing/superseding a token.
                 _prov_url = PROVIDER_URLS.get("email", "")
-                _provider_ok = bool(_prov_url and PROVIDER_SECRET)
-                if _is_production_mode() and _prov_url.startswith("http://"):
-                    _provider_ok = False
+                _provider_ok = bool(_prov_url and PROVIDER_SECRET and _provider_deliverable(_prov_url))
                 _can_deliver = (_enc_body is not None and _provider_ok) or _test_exposed
                 if _queued >= 3 or not _can_deliver:
                     audit(c, u["firm_id"], None, email, "password_reset_throttled",

@@ -462,7 +462,7 @@ class TestCorrective2API(unittest.TestCase):
         self.assertEqual(data.get("code"), "IDEMPOTENCY_IN_PROGRESS")
         # age the placeholder (restart recovery): stale pending is reclaimed, executes once
         c = server.conn()
-        c.execute("UPDATE idempotency_keys SET created_at=datetime('now','-1 hour') WHERE idem_key='crash-key-1'")
+        c.execute("UPDATE idempotency_keys SET created_at=datetime('now','-1 hour'), lease_expires_at='2001-01-01', heartbeat_at='2001-01-01' WHERE idem_key='crash-key-1'")
         c.commit(); c.close()
         code, data = self.ca.call("POST", "/api/jobs/job-cl-acme-2026-11/request-documents", {"channel": "whatsapp"},
                                   extra_headers={"Idempotency-Key": "crash-key-1"})

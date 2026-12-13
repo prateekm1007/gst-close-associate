@@ -127,7 +127,10 @@ from the effective cancellation date through the revocation ORDER date, the
 claim return period overlaps that span, and the return is filed within
 window (i) the s.16(4) deadline or (ii) within 30 days after the revocation
 ORDER date — whichever is later. No fixed-day proxy may substitute for the
-statutory period. Cancellation order date, effective cancellation date
+statutory period. The claim RETURN period is the actual filing period:
+monthly filers by calendar month, QRMP filers by the full quarter containing
+the claim month (GSTR-3B is quarterly; PMT-06 months are not returns).
+Missing/malformed claim periods fail closed. Cancellation order date, effective cancellation date
 (Section 29(2) permits retrospective specified dates), revocation order date
 and filing date are modelled separately; structured invoice-bound
 S16_EXCEPTION evidence (validated order metadata) plus separate CA
@@ -168,7 +171,9 @@ delivery over the configured provider connection (plaintext never persisted),
 and undecryptable/expired payloads fail closed with nothing sent. No reset
 token is created unless its delivery can be queued atomically in the same
 transaction (outbox capacity + encryption configured AND a usable email
-provider — URL + secret, HTTPS mandatory in production), so a created token can
+provider — URL + secret, parsed-scheme HTTPS mandatory in production
+(case-insensitive; invalid/unsupported schemes and https→http redirect
+downgrades refused at issuance and dispatch)), so a created token can
 never silently supersede an earlier delivered one; when delivery cannot be
 made no token is created and existing usable tokens are preserved. 10.3b The scheduler worker
 dispatches the outbox AUTOMATICALLY every tick (same core as the manual route),
@@ -220,11 +225,14 @@ actually written; failures are audited; an internal SQLite checkpoint alone
 is never reported as external completion. 13.3 The chain is tamper-evident;
 immutability/WORM is claimed only when genuinely used.
 13.4 Idempotency claims are durable BEFORE side effects (placeholder row
-committed at claim time; persistent store failure rejects the request with
-503 before executing anything; completions update the placeholder with
-retry and explicit audit on ultimate failure). Stale placeholders are
-reconciled against already-committed side effects before any reclaim, so a
-crash after commit can never duplicate the operation. Replays never re-execute.
+committed at claim time with a lease + heartbeat thread; persistent store
+failure rejects the request with 503 before executing anything; completions
+update the placeholder with retry and explicit audit on ultimate failure).
+Live leases are never reclaimed at any age. Expired leases are reconciled
+PER ACTION against committed side effects (documents, evidence, comms,
+approvals, filings, recon runs) before any reclaim; actions without a proven
+reconciler stay pending fail-closed rather than risking duplicates. Replays
+never re-execute.
 
 ## Article 14 — Supply chain
 14.1 GitHub Actions are pinned to immutable commit SHAs. 14.2 Dependabot
