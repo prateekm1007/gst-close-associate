@@ -16,7 +16,8 @@ CANONICAL_FIELDS = ["invoice_no", "date", "supplier_gstin", "supplier_name", "ta
                     "amends_invoice_no", "original_invoice_no", "source_level", "ims_applicable",
                     "itc_category_applicable", "boe_no", "import_igst_ref", "isd_document_ref",
                     "blocked_credit_flag", "rcm_payment_ref", "original_invoice_date", "blocked_category",
-                    "blocked_source", "blocked_rule_version", "blocked_reviewer"]
+                    "blocked_source", "blocked_rule_version", "blocked_reviewer",
+                    "receipt_status", "receipt_value", "paid_amount", "paid_date", "payment_deemed_paid"]
 
 KEY_ALIASES = {}
 for _canon, _aliases in {
@@ -37,6 +38,11 @@ for _canon, _aliases in {
     "place_of_supply": ("placeofsupply", "pos"),
     "recipient_gstin": ("recipientgstin",),
     "source_level": ("sourcelevel", "level"),
+    "receipt_status": ("receiptstatus", "grnstatus", "receiptstate"),
+    "receipt_value": ("receiptvalue", "receivedvalue", "receivedamount", "receiptamount"),
+    "paid_amount": ("paidamount", "amountpaid", "paymentamount", "paidvalue"),
+    "paid_date": ("paiddate", "paymentdate"),
+    "payment_deemed_paid": ("deemedpaid", "paymentdeemedpaid", "deemedpaidflag"),
 }.items():
     for _a in _aliases:
         KEY_ALIASES[_a] = _canon

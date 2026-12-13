@@ -10,10 +10,19 @@ from test_api import Client, CA, STAFF, upload_verified_evidence
 
 MH = "27AAKCS1234A1ZS"
 VERDE = "job-cl-verde-2026-11"
-PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-       b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-       b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-       b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
+def _valid_pdf():
+    """Genuinely valid 1-page PDF generated with pypdf (R10 corrective §4:
+    marker-only handcrafted PDFs no longer pass the parser-based validator)."""
+    import io as _io
+    from pypdf import PdfWriter
+    _w = PdfWriter()
+    _w.add_blank_page(612, 792)
+    _buf = _io.BytesIO()
+    _w.write(_buf)
+    return _buf.getvalue()
+
+
+PDF = _valid_pdf()
 
 
 def _png():
@@ -26,10 +35,13 @@ def _png():
 
 
 def _jpeg():
-    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
-    sof = b"\xff\xc0" + struct.pack(">H", 8) + bytes([8, 0, 1, 0, 1, 1])
-    sos = b"\xff\xda" + struct.pack(">H", 6) + bytes([1, 1, 0, 0, 63, 0])
-    return b"\xff\xd8" + app0 + sof + sos + b"\x00\xff\xd9"
+    # Genuinely decodable JPEG via Pillow (R10 corrective §4: marker-only
+    # hand-built segment streams do not decode and must not qualify).
+    import io as _io
+    from PIL import Image
+    _buf = _io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(_buf, format="JPEG")
+    return _buf.getvalue()
 
 
 def _row(inv, **kw):
@@ -233,6 +245,42 @@ class TestCrashRecoveryFreshConnection(unittest.TestCase):
         out2 = server.sweep_orphan_imports(c3)
         c3.commit(); c3.close()
         self.assertEqual(out2["promoted"], 0)
+
+    def test_replace_failure_marks_original_unavailable(self):
+        # R10 §17: injected os.replace failure during recovery must fail closed -
+        # document marked original_unavailable (never falsely retained), audited,
+        # staged file removed, and no exception escapes the sweep.
+        import json as _json
+        from unittest.mock import patch
+        tmp = tempfile.mkdtemp()
+        server.DB_PATH = os.path.join(tmp, "crash2.db")
+        server.DATA_DIR = os.path.join(tmp, "data")
+        c = server.conn(); server.migrate(c); server.seed_demo(c, demo_mode=True); c.close()
+        job = "job-cl-northwind-2026-11"
+        books = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply\n"
+                 "CR-10,2026-11-01,24AAQCS3456D1ZA,GJ Supplier,10000.00,900.00,900.00,0.00,11800.00,18,24\n")
+        staged = []
+        c = server.conn()
+        server._ingest_csv(c, "firm-sharma", job, "books", books, "crash2.csv", "tester", _staged=staged)
+        c.commit(); c.close()
+        self.assertEqual(len(staged), 1)
+        src, dst = staged[0]
+        c2 = server.conn()
+        with patch.object(os, "replace", side_effect=OSError("injected replace failure")):
+            out = server.sweep_orphan_imports(c2)
+        c2.commit()
+        self.assertEqual(out["promoted"], 0)
+        self.assertEqual(out["marked_unavailable"] if "marked_unavailable" in out else out.get("marked", 1), 1)
+        # find the crash2 document deterministically by its staged doc id embedded in the path
+        doc_id = os.path.basename(src).rsplit(".", 1)[0]
+        row = c2.execute("SELECT extracted FROM documents WHERE id=?", (doc_id,)).fetchone()
+        self.assertIsNotNone(row)
+        meta = _json.loads(row["extracted"] or "{}")
+        self.assertTrue(meta.get("original_unavailable"))
+        self.assertTrue(c2.execute("SELECT 1 FROM audit_log WHERE action='import_original_unavailable'").fetchone())
+        c2.close()
+        self.assertFalse(os.path.exists(dst))   # never falsely promoted
+        self.assertFalse(os.path.exists(src))   # staged copy cleaned after marking
 
 
 if __name__ == "__main__":

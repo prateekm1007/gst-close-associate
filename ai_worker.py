@@ -30,6 +30,14 @@ SOURCE_REGISTRY = [
      "publisher": "GST Portal / CBIC advisories", "effective": "2024-10-01"},
     {"id": "qrmp-scheme", "title": "QRMP scheme - quarterly GSTR-1 (13th), state-wise quarterly GSTR-3B (22nd/24th), PMT-06 (25th), IFF (13th), GSTR-2BQ on 14th",
      "publisher": "CBIC notifications (verify current notification at deployment)", "effective": "2021-01-01"},
+    {"id": "cgst-rules-rule37", "title": "CGST Rules Rule 37 - reversal of ITC for non-payment to supplier within 180 days, proportionate to unpaid amount (NN 19/2022-CT dt 28.09.2022; proportionate restoration NN 26/2022-CT dt 26.12.2022 w.e.f. 01.10.2022)",
+     "publisher": "CBIC", "effective": "2022-10-01"},
+    {"id": "cgst-act-s16-2-b", "title": "CGST Act Section 16(2)(b) - receipt of goods or services condition incl. Explanation (deemed receipt on direction/title transfer) and lots/instalments proviso",
+     "publisher": "Government of India (bare Act)", "effective": "2017-07-01"},
+    {"id": "cbic-circular-241-35-2024-gst", "title": "CBIC Circular 241/35/2024-GST dated 31.12.2024 - Section 16(2)(b) deemed receipt at EXW handover to transporter",
+     "publisher": "CBIC", "effective": "2024-12-31"},
+    {"id": "cgst-rules-rule61-qrmp", "title": "CGST Rules Rule 61(6) - QRMP quarterly GSTR-3B due dates by state category (22nd Category A incl. UTs 26/31/34/35; 24th Category B), substituted w.e.f. 01.01.2021 (NN 82/2020-CT)",
+     "publisher": "CBIC", "effective": "2021-01-01"},
 ]
 
 
@@ -40,24 +48,83 @@ def retrieve_rules(query_terms):
 
 
 _REDACT_PATTERNS = [
-    (re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b"), "[GSTIN]"),
+    (re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]\b", re.IGNORECASE), "[GSTIN]"),
     (re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[EMAIL]"),
-    (re.compile(r"\+?91[\s-]?\d{10}|\b\d{10}\b"), "[PHONE]"),
+    # PAN: 5 letters, 4 digits, 1 letter (holder-type char); optional separators
+    (re.compile(r"\b[A-Za-z]{5}[ -]?\d{4}[ -]?[A-Za-z]\b"), "[PAN]"),
+    # IFSC: 4 bank letters, 0, 6 alphanumerics
+    (re.compile(r"\b[A-Za-z]{4}0[A-Za-z0-9]{6}\b"), "[IFSC]"),
+    # Contextual bank account numbers (corrective §10): 9-12 digit values ONLY
+    # immediately after account keywords, so ordinary invoice numbers and
+    # monetary amounts without that context are never redacted.
+    (re.compile(r"(?i)\b((?:account|a/c|acct)(?:\s*(?:no|number|num))?\.?)\s*[:#-]?\s*\d[\d\s-]{6,16}\d"), r"\1 [BANK_ACCOUNT]"),
+    # Aadhaar: spaced/hyphenated 4-4-4 groups (first digit 2-9), or bare 12-digit starting 2-9
+    # not part of a longer number / decimal amount.
+    (re.compile(r"\b[2-9]\d{3}[ -]\d{4}[ -]\d{4}\b"), "[AADHAAR]"),
+    (re.compile(r"(?<![\d.])[2-9]\d{11}(?![\d.])"), "[AADHAAR]"),
+    # Long bare digit runs (13-18) are bank-account-length identifiers in free text;
+    # structured invoice/amount fields are protected by field-aware handling and
+    # the decimal lookarounds keep money strings intact.
+    (re.compile(r"(?<![\d.])\d{13,18}(?![\d.])"), "[BANK_ACCOUNT]"),
+    # Indian mobile with optional +91 / 91 / 0 prefix and spaces/dashes, e.g.
+    # +91 98765 43210, 09876543210, 98765-43210. Bare 10-digit forms must start
+    # 6-9 so ordinary invoice numbers / order ids are not eaten.
+    (re.compile(r"(?<!\d)(?:\+?91[\s-]?|0[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\d)"), "[PHONE]"),
 ]
 
+# Field-aware redaction (R10 §12): values under these keys are PII by meaning
+# regardless of textual shape (bank account numbers have no reliable pattern).
+_PII_FIELD_KEYS = {
+    "pan", "aadhaar", "aadhar", "bank_account", "bankaccount", "account_no",
+    "account_number", "ifsc", "phone", "mobile", "email", "email_address",
+    "contact_phone", "contact_email", "password", "secret", "token",
+    "gstin", "supplier_gstin", "recipient_gstin", "buyer_gstin",
+    # Named parties (corrective F-12): customer/supplier/contact/party names
+    "customer_name", "supplier_name", "contact_name", "contact_person",
+    "party_name", "buyer_name", "seller_name", "consignee_name", "ship_to_name",
+}
+_PII_FIELD_SUBSTRINGS = ("bank_account", "account_no", "aadhaar", "aadhar",
+                         "customer_name", "supplier_name", "contact_name", "party_name")
 
-def redact_pii(obj):
-    """Tenant-aware PII minimisation before any external provider call."""
+
+def _is_pii_key(k):
+    ks = str(k).strip().lower().replace(" ", "_")
+    return ks in _PII_FIELD_KEYS or any(s in ks for s in _PII_FIELD_SUBSTRINGS)
+
+
+def redact_pii_detailed(obj, _stats=None):
+    """Returns (redacted_obj, stats). Stats carries COUNTS ONLY - never originals."""
+    if _stats is None:
+        _stats = {"fields_redacted": 0, "text_pattern_hits": 0}
     if isinstance(obj, str):
         out = obj
         for pat, repl in _REDACT_PATTERNS:
-            out = pat.sub(repl, out)
-        return out
+            out, n = pat.subn(repl, out)
+            _stats["text_pattern_hits"] += n
+        return out, _stats
     if isinstance(obj, dict):
-        return {k: redact_pii(v) for k, v in obj.items()}
+        result = {}
+        for k, v in obj.items():
+            if _is_pii_key(k) and isinstance(v, (str, int)) and str(v).strip():
+                result[k] = "[REDACTED_FIELD]"
+                _stats["fields_redacted"] += 1
+            else:
+                result[k], _stats = redact_pii_detailed(v, _stats)
+        return result, _stats
     if isinstance(obj, list):
-        return [redact_pii(x) for x in obj]
-    return obj
+        out_list = []
+        for x in obj:
+            red, _stats = redact_pii_detailed(x, _stats)
+            out_list.append(red)
+        return out_list, _stats
+    return obj, _stats
+
+
+def redact_pii(obj):
+    """Tenant-aware PII minimisation before any external provider call.
+    Numeric monetary values and non-PII scalars pass through unchanged."""
+    redacted, _stats = redact_pii_detailed(obj)
+    return redacted
 
 RULE_LIBRARY = {
     "MISSING_IN_2B": ("ITC is available only when the invoice is reported by the supplier in GSTR-1 and reflected in GSTR-2B (Section 16(2) conditions).",
@@ -230,22 +297,24 @@ class AIWorker:
 
     def _run_model(self, task, context, fallback):
         provider_name = getattr(self.provider, "name", type(self.provider).__name__)
-        context = redact_pii(context)  # PII minimisation before ANY provider (incl. fake/local audit trail)
+        context, _red_stats = redact_pii_detailed(context)  # PII minimisation before ANY provider (incl. fake/local audit trail); counts only, never originals
         try:
             out = self.provider.complete(task, context)
         except Exception as e:
-            return {**fallback, "provider": provider_name, "accepted": False,
+            return {**fallback, "provider": provider_name, "accepted": False, "pii_redaction": _red_stats,
                     "rejection_reason": f"provider_error:{type(e).__name__}",
                     "needs_human_review": True}
         if out is None:
             return {**fallback, "provider": provider_name, "accepted": True, "rejection_reason": "",
+                    "pii_redaction": _red_stats,
                     "needs_human_review": float(fallback.get("confidence", 0)) < CONFIDENCE_THRESHOLD}
         ok, why = _validate_output(out)
         if not ok:
-            return {**fallback, "provider": provider_name, "accepted": False,
+            return {**fallback, "provider": provider_name, "accepted": False, "pii_redaction": _red_stats,
                     "rejection_reason": why, "needs_human_review": True}
         conf = float(out["confidence"])
         return {"explanation": str(out["explanation"]), "citations": [str(c) for c in out["citations"]],
                 "confidence": conf, "next_action": str(out.get("next_action") or fallback.get("next_action", "")),
                 "provider": provider_name, "accepted": True, "rejection_reason": "",
+                "pii_redaction": _red_stats,
                 "needs_human_review": conf < CONFIDENCE_THRESHOLD}

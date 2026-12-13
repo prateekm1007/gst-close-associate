@@ -1,0 +1,4 @@
+# Verified test-count baseline (Gate 5): CI fails if the collected test
+# count falls below this number. Additive tests are allowed; raising the
+# baseline is a deliberate, reviewed change. README carries no count.
+284

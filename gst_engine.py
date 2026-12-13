@@ -22,7 +22,10 @@ GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
 
 # Versioned rule set (Rule 6): every summary stamps the rules that produced it,
 # so a future statutory change is a new version, never a silent edit.
-RULE_SET_VERSION = "GST-RULES-2026.1"
+# GST-RULES-2026.2 (Gate 6): adds Rule 37 proportionate reversal/re-avail
+# (NN 19/2022-CT as restored proportionately by NN 26/2022-CT) and the
+# Section 16(2)(b) receipt gate incl. lots proviso + Circular 241/35/2024-GST.
+RULE_SET_VERSION = "GST-RULES-2026.2"
 RULE_SET_EFFECTIVE = "2026-04-01"
 
 DOC_INV, DOC_CN, DOC_DN = "INV", "CN", "DN"
@@ -207,8 +210,92 @@ def itc_category(row):
     return "unknown"
 
 
-# QRMP quarterly GSTR-3B due day by state category (Notification-based schedule,
-# FY2026-27): Category X -> 22nd, Category Y -> 24th. GSTR-1 quarterly -> 13th.
+def receipt_assessment(row):
+    """Section 16(2)(b) receipt gate data (Gate 6). Authorities: CGST Act
+    s.16(2)(b) + Explanation (deemed receipt on direction incl. title
+    transfer before/during movement; services to any person on direction
+    and account — Explanation substituted w.e.f. 01.02.2019); s.16(2)
+    proviso (goods in lots/instalments: credit on receipt of last lot);
+    Circular 241/35/2024-GST dt 31.12.2024 (EXW handover to transporter =
+    deemed receipt). Conservative product model for partial/lot receipt:
+    claim-ready never exceeds the received fraction (receipt_value /
+    taxable) until receipt is complete — never over-claims vs the statute.
+    Returns {status, fraction(Decimal)}: received | partial |
+    partial_unquantified | not_received | unrecorded | unknown."""
+    st = str(row.get("receipt_status") or "").strip().lower()
+    if st == "received":
+        return {"status": "received", "fraction": Decimal("1")}
+    if st == "partial":
+        try:
+            rv = D(str(row.get("receipt_value") or "").replace(",", "").strip())
+        except Exception:
+            return {"status": "partial_unquantified", "fraction": Decimal("0")}
+        taxable = abs(D(row.get("taxable") or 0))
+        if rv <= 0 or taxable <= 0:
+            return {"status": "partial_unquantified", "fraction": Decimal("0")}
+        frac = rv / taxable
+        if frac >= 1:
+            return {"status": "received", "fraction": Decimal("1")}
+        return {"status": "partial", "fraction": frac}
+    if st == "not_received":
+        return {"status": "not_received", "fraction": Decimal("0")}
+    if st == "":
+        return {"status": "unrecorded", "fraction": Decimal("0")}
+    return {"status": "unknown", "fraction": Decimal("0")}
+
+
+def rule37_assessment(row, eval_date, total):
+    """Rule 37 180-day non-payment position (Gate 6). Authorities: CGST
+    Rule 37(1) substituted w.e.f. 01.10.2022 (NN 19/2022-CT dt 28.09.2022),
+    proportionate-to-unpaid restored retrospectively w.e.f. 01.10.2022 by
+    NN 26/2022-CT dt 26.12.2022; s.16(2) second proviso (180 days from
+    invoice issue; RCM supplies excluded), third proviso + Rule 37(2)
+    (re-avail on subsequent payment), Rule 37(4) (s.16(4) does not bar
+    re-availment); Rule 37(1) provisos (Schedule I supplies and s.15(2)(b)
+    additions deemed paid). `paid_amount`/`paid_date` are the recipient's
+    cumulative payment record for value+tax on this invoice as of the
+    evaluation date. Returns provenance dict; status one of deemed_paid,
+    not_evaluable, invalid_amount, not_applicable_zero_total,
+    within_180_days, paid_in_full, reavail, reversal_due."""
+    if truthy(row.get("payment_deemed_paid")):
+        return {"status": "deemed_paid"}
+    inv = _parse_invoice_date(row.get("date"))
+    if inv is None:
+        return {"status": "not_evaluable", "reason": "invoice_date_unparseable"}
+    deadline = _add_days(inv, 180)
+    prov = {"invoice_date": inv.isoformat(), "deadline_180d": deadline.isoformat()}
+    raw = str(row.get("paid_amount") or "").strip()
+    try:
+        paid = D(raw.replace(",", "")) if raw else Decimal("0")
+    except Exception:
+        return {"status": "invalid_amount", **prov}
+    paid_date = _parse_invoice_date(row.get("paid_date"))
+    prov["paid_amount"] = str(q(paid))
+    prov["paid_date"] = paid_date.isoformat() if paid_date else None
+    if eval_date is None:
+        return {"status": "not_evaluable", "reason": "evaluation_date_unavailable", **prov}
+    if total <= 0:
+        return {"status": "not_applicable_zero_total", **prov}
+    if eval_date <= deadline:
+        return {"status": "within_180_days", **prov}
+    unpaid = total - paid
+    if unpaid < 0:
+        unpaid = Decimal("0")
+    prov["unpaid_amount"] = str(q(unpaid))
+    if unpaid == 0:
+        return {"status": "reavail" if (paid_date and paid_date > deadline) else "paid_in_full", **prov}
+    paid_fraction = (paid / total) if paid > 0 else Decimal("0")
+    if paid_fraction > 1:
+        paid_fraction = Decimal("1")
+    return {"status": "reversal_due", "paid_fraction": paid_fraction, **prov}
+
+
+# QRMP quarterly GSTR-3B due day by state category — CGST Rule 61(6) as
+# substituted w.e.f. 01.01.2021 (NN 82/2020-CT dt 10.11.2020; scheme per
+# NN 84/2020-CT dt 10.11.2020 + Circular 143/13/2020-GST): Category X -> 22nd,
+# Category Y -> 24th. Gate-6 re-verification (2026-12): the code set below
+# matches Rule 61 exactly incl. UTs (26 Daman&Diu/Dadra&Nagar Haveli,
+# 31 Lakshadweep, 34 Puducherry, 35 A&N); tested in test_r10_corrective12.
 # PMT-06 monthly payment -> 25th. IFF -> 13th. Verify against portal at deployment;
 # the table is versioned via RULE_SET_VERSION.
 QRMP_3B_CATEGORY_X = {"22", "23", "24", "27", "29", "30", "32", "33", "36", "37",  # CG MP GJ MH KA GA KL TN TS AP
@@ -315,10 +402,108 @@ def filing_schedule(period, is_qrmp=False, state_code=""):
             "calendar_rule_version": RULE_SET_VERSION}
 
 
+def _parse_invoice_date(v):
+    from datetime import datetime as _dt
+    s = str(v or "").strip()
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d"):
+        try:
+            return _dt.strptime(s, fmt).date()
+        except Exception:
+            continue
+    return None
+
+
+def s16_deadline(invoice_date_str, annual_return_dates=None):
+    """Section 16(4) deadline: 30 November following the invoice's financial
+    year, or the annual return furnishing date for that FY, whichever is earlier.
+    Returns (deadline_date, fy_start_year) or (None, None) if date unparseable."""
+    d = _parse_invoice_date(invoice_date_str)
+    if d is None:
+        return None, None
+    fy_start = d.year if d.month >= 4 else d.year - 1
+    deadline = date(fy_start + 1, 11, 30)
+    if annual_return_dates:
+        filed_raw = annual_return_dates.get(fy_start) or annual_return_dates.get(str(fy_start))
+        filed = _parse_invoice_date(filed_raw) if filed_raw else None
+        if filed and filed < deadline:
+            deadline = filed
+    return deadline, fy_start
+
+
+# Section 16(5) (CGST Act, inserted by Finance (No.2) Act 2024 s.118 w.e.f.
+# 01-07-2017): notwithstanding s.16(4), ITC on invoices/debit notes pertaining
+# to FY2017-18, 2018-19, 2019-20 or 2020-21 may be taken in any s.39 return
+# FILED UP TO 30 November 2021. This is a statutory eligibility rule: it does
+# not depend on any product evidence document (the CA approval gate at filing
+# remains the internal control, recorded separately).
+S16_5_FYS = {2017, 2018, 2019, 2020}
+S16_5_CLAIM_BY = date(2021, 11, 30)
+
+
+def _add_days(d, n):
+    from datetime import timedelta as _td
+    return d + _td(days=n)
+
+
+def _add_months_to_date(d, months):
+    import calendar as _cal
+    total = d.year * 12 + (d.month - 1) + int(months)
+    y, m0 = divmod(total, 12)
+    m = m0 + 1
+    return date(y, m, min(d.day, _cal.monthrange(y, m)[1]))
+
+
+def _parse_claim_period(v):
+    """Canonical claim-period syntax YYYY-MM with a valid month (corrective §6).
+    Suffixes, padding variants and malformed values are rejected, never trimmed."""
+    import re as _re
+    s = str(v or "")
+    if not _re.fullmatch(r"\d{4}-\d{2}", s):
+        return None
+    y, m = int(s[:4]), int(s[5:7])
+    if not (1 <= m <= 12):
+        return None
+    return y, m
+
+
+def s16_evaluation_date(return_filing_date=None, claim_period=None, books=None,
+                        is_qrmp=False, buyer_state=""):
+    """Explicit return-filing/evaluation date for the s.16 time-limit test.
+
+    Priority: (1) the ACTUAL s.39 return filing date when supplied (filing-time
+    re-evaluation); (2) the INTENDED statutory GSTR-3B due date for the claim
+    period (monthly 20th of next month; QRMP quarter-end 22nd/24th by state) —
+    an explicit modelled filing date, never the tax-period end; (3) fail
+    closed (None, basis='unavailable_fail_closed') when neither exists or the
+    supplied date is unparseable. Returns (date_or_None, basis)."""
+    if return_filing_date:
+        d = _parse_invoice_date(return_filing_date)
+        return (d, "actual_return_filing_date") if d else (None, "unavailable_fail_closed")
+    if claim_period not in (None, "") and _parse_claim_period(claim_period) is None:
+        return None, "unavailable_fail_closed"  # malformed supplied period: never trimmed/accepted
+    period = str(claim_period or "") or None
+    if not period and books:
+        months = [str(r.get("date") or "")[:7] for r in books if str(r.get("date") or "")[:4].isdigit()]
+        period = max(months) if months else None
+    if period:
+        try:
+            due = filing_schedule(period, is_qrmp, buyer_state)["gstr3b_due"]
+            d = _parse_invoice_date(due)
+            if d:
+                return d, "intended_statutory_due_date"
+        except Exception:
+            pass
+    return None, "unavailable_fail_closed"
+
+
 def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLERANCE,
               prior_period_keys=None, prior_book_keys=None, prior_claimed_keys=None,
               prior_portal_keys=None, verified_evidence_keys=None, resolved_blockers=None,
-              rcm_verified_keys=None, import_boe_keys=None, import_igst_keys=None, isd_verified_keys=None):
+              rcm_verified_keys=None, import_boe_keys=None, import_igst_keys=None, isd_verified_keys=None,
+              claim_period=None, annual_return_dates=None, return_filing_date=None, is_qrmp=False,
+              filing_date_basis=None,
+              cancellation_order_date=None, cancellation_effective_date=None, revocation_order_date=None,
+              s16_exception_keys=None):
     """Returns (results, exceptions, summary). Pure & deterministic, order-independent.
     prior_claimed_keys: match_key()s whose ITC was already claimed+approved/filed in
     an earlier period (hard duplicate). prior_book_keys: earlier-period book entries
@@ -326,6 +511,33 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     block (a portal appearance is not a claim). verified_evidence_keys: match_keys
     with server-verified evidence documents bound (import/ISD verified amounts)."""
     tol = D(tolerance)
+    # Section 16 time-limit evaluation date (R10 corrective §2): explicit actual
+    # filing date if supplied, else the intended statutory GSTR-3B due date for
+    # the claim period, else fail closed. The tax-period END is never used.
+    _claim_date, _filing_basis = s16_evaluation_date(
+        return_filing_date, claim_period, books, is_qrmp=is_qrmp, buyer_state=buyer_state)
+    if filing_date_basis and _claim_date is not None:
+        _filing_basis = filing_date_basis
+    # Actual RETURN period interval for s.16(6) (corrective §3): monthly filers
+    # claim by calendar month; QRMP filers file GSTR-3B QUARTERLY (M3 job), so
+    # the return period is the whole quarter containing the claim month.
+    # Missing/malformed period -> (None, None) -> fail closed in 16(6).
+    _claim_period_start = None
+    _claim_period_end = None
+    _cp_parsed = _parse_claim_period(claim_period) if claim_period not in (None, "") else None
+    if _cp_parsed is not None:
+        try:
+            _cy2, _cm2 = _cp_parsed
+            if is_qrmp:
+                _qm = ((_cm2 - 1) // 3) * 3 + 1
+                _claim_period_start = date(_cy2, _qm, 1)
+                _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 3), -1)
+            else:
+                _claim_period_start = date(_cy2, _cm2, 1)
+                _claim_period_end = _add_days(_add_months_to_date(_claim_period_start, 1), -1)
+        except Exception:
+            _claim_period_start = None
+            _claim_period_end = None
     prior_claimed_keys = set(prior_claimed_keys or set()) | set(prior_period_keys or set())
     prior_book_keys = set(prior_book_keys or set())
     prior_portal_keys = set(prior_portal_keys or set())  # informational only - never a blocker
@@ -343,6 +555,14 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     isd_verified_keys = set(isd_verified_keys or set())
     books = aggregate_line_rows(list(books))
     portal = aggregate_line_rows(list(portal))
+    # Gate 6 tracked regimes (per run, INV rows): receipt/payment enforcement
+    # activates when the purchase register actually carries receipt/payment
+    # tracking for this job. Untracked legacy datasets are labelled
+    # NOT_TRACKED in per-invoice provenance + summary counts (never silent).
+    _receipt_tracked = any(norm_doc_type(b) == DOC_INV and (str(b.get("receipt_status") or "").strip() or str(b.get("receipt_value") or "").strip()) for b in books)
+    _payment_tracked = any(norm_doc_type(b) == DOC_INV and (str(b.get("paid_amount") or "").strip() or str(b.get("paid_date") or "").strip() or truthy(b.get("payment_deemed_paid"))) for b in books)
+    _rule37_reversal_total = Decimal("0")
+    _receipt_untracked_count = 0
     portal_by_key = {}
     for p in portal:
         portal_by_key.setdefault(match_key(p), []).append(p)
@@ -532,6 +752,89 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 status = "CROSS_PERIOD_REPEAT"
             buckets["duplicate"] += abs(s_tax)
 
+        # Section 16(4)/(5)/(6) time limit (R10 corrective §2) - evaluated per
+        # invoice against the explicit return-filing/evaluation date:
+        #  16(4): filing on/before 30 Nov following the invoice FY, or the
+        #         relevant annual return furnishing date, whichever is earlier.
+        #  16(5): FY2017-18..2020-21 invoices/debit notes in a s.39 return filed
+        #         up to 2021-11-30 (statutory; no evidence document required).
+        #  16(6): availment not restricted under 16(4) on the cancellation ORDER
+        #         date, and filing within (i) the 16(4) deadline or (ii) 30 days
+        #         after the revocation ORDER date for the cancellation-to-
+        #         revocation period return — whichever is later; evidenced +
+        #         CA-reviewed S16_EXCEPTION key required (product control).
+        _s16_exc_applied = False
+        _s16_prov = {"filing_date_basis": _filing_basis,
+                     "filing_date": _claim_date.isoformat() if _claim_date else None}
+        if doc == DOC_CN:
+            # Section 16(4) restricts invoices/debit notes; a credit note's
+            # reduction is not time-gated (only its missing/unparseable date is).
+            _s16_prov["cn_exempt_from_s16_time_gate"] = True
+        _ideadline, _fy = s16_deadline(b.get("date"), annual_return_dates)
+        if _ideadline is not None:
+            _s16_prov["s16_4_deadline"] = _ideadline.isoformat()
+            _s16_prov["invoice_fy_start"] = _fy
+        if _ideadline is None:
+            blk("ITC_TIME_LIMIT_REVIEW")
+            exc("ITC_TIME_LIMIT_REVIEW", "high", b,
+                "Invoice date is missing/unparseable; Section 16(4) time-limit eligibility cannot be established.",
+                "CA to record a valid invoice date; time-expired ITC requires Section 16(5)/(6) evaluation.", "ca", True,
+                f"books:{b.get('invoice_no')} date={b.get('date','MISSING')} rule={RULE_SET_VERSION} s16(4)")
+        elif _claim_date is None and doc != DOC_CN:
+            blk("ITC_TIME_LIMIT_REVIEW")
+            exc("ITC_TIME_LIMIT_REVIEW", "high", b,
+                "No return filing/evaluation date is available; Section 16(4) eligibility fails closed rather than assuming the tax-period end is the filing date.",
+                "CA to supply the actual/intended GSTR-3B filing date for this claim.", "ca", True,
+                f"books:{b.get('invoice_no')} deadline={_ideadline.isoformat()} fy={_fy} filing_date=UNAVAILABLE rule={RULE_SET_VERSION} s16(4)")
+        elif _claim_date is not None and _claim_date > _ideadline and doc != DOC_CN:
+            _ok16 = False
+            _mode16 = None
+            if _fy in S16_5_FYS and _claim_date <= S16_5_CLAIM_BY:
+                _ok16 = True
+                _mode16 = "s16_5_statutory_window"
+            else:
+                _ord = _parse_invoice_date(cancellation_order_date)
+                _eff = _parse_invoice_date(cancellation_effective_date) or _ord
+                _rev = _parse_invoice_date(revocation_order_date)
+                _invd = _parse_invoice_date(b.get("date"))
+                _not_restricted = bool(_ord and _ord <= _ideadline)
+                _w_ii_end = _add_days(_rev, 30) if _rev else None
+                # Exact statutory period test (no fixed-day proxy): the invoice
+                # must pertain to the period from the effective cancellation date
+                # through the revocation ORDER date (s.16(6)(ii)), the claim
+                # return period must overlap that span, and the return must be
+                # filed within 30 days after the revocation order date.
+                _invoice_in_period = bool(_eff and _rev and _invd and _eff <= _invd <= _rev)
+                # Fail closed (corrective §4): a missing/malformed claim period can
+                # NEVER satisfy the period-overlap test by default.
+                _period_overlaps = False
+                if _claim_period_start is not None and _claim_period_end is not None and _eff and _rev:
+                    _period_overlaps = _claim_period_start <= _rev and _claim_period_end >= _eff
+                _in_w_ii = bool(_rev and _invoice_in_period and _period_overlaps
+                                and _rev <= _claim_date <= _w_ii_end)
+                _s16_prov.update({
+                    "cancellation_order_date": _ord.isoformat() if _ord else None,
+                    "cancellation_effective_date": _eff.isoformat() if _eff else None,
+                    "revocation_order_date": _rev.isoformat() if _rev else None,
+                    "not_restricted_on_cancellation_order_date": _not_restricted,
+                    "invoice_in_cancellation_period": _invoice_in_period,
+                    "claim_period_overlaps_cancellation_period": _period_overlaps,
+                    "revocation_window_end": _w_ii_end.isoformat() if _w_ii_end else None,
+                    "s16_exception_evidenced_and_ca_reviewed": key in (s16_exception_keys or set()),
+                })
+                if _not_restricted and _in_w_ii and key in (s16_exception_keys or set()):
+                    _ok16 = True
+                    _mode16 = "s16_6_revocation_window"
+            if _ok16:
+                _s16_exc_applied = True
+                _s16_prov["exception_applied"] = _mode16
+            else:
+                blk("ITC_TIME_LIMIT_REVIEW")
+                exc("ITC_TIME_LIMIT_REVIEW", "high", b,
+                    f"Invoice dated {b.get('date')} (FY {_fy}-{str(_fy+1)[2:]}) is beyond the Section 16(4) deadline {_ideadline.isoformat()} for the return filing/evaluation date {_claim_date.isoformat()} (basis={_filing_basis}); neither the Section 16(5) window (FY2017-18..2020-21, filed up to 2021-11-30) nor an evidenced Section 16(6) cancellation/revocation window applies.",
+                    "CA to evaluate Section 16(5)/(6) relief on the statutory dates with evidence; do not claim silently.", "ca", True,
+                    f"books:{b.get('invoice_no')} deadline={_ideadline.isoformat()} fy={_fy} filing_date={_claim_date.isoformat()} basis={_filing_basis} rule={RULE_SET_VERSION} s16(4)/(5)/(6)")
+
         for code, reason in verrors:
             blk(code)
             if code == "INVALID_GSTIN":
@@ -593,7 +896,35 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 f"Import invoice {b.get('invoice_no')}: IGST via bill of entry (tax Rs {s_tax}), claimed outside GSTR-2B matching.",
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
                 f"books:{b.get('invoice_no')} import")
+            _imp_receipt_prov, _imp_rfrac = None, Decimal("1")
+            if doc == DOC_INV and _receipt_tracked:
+                _ra = receipt_assessment(b)
+                _imp_receipt_prov = {"tracked": True, "status": _ra["status"], "fraction": str(_ra["fraction"])}
+                if _ra["status"] == "partial":
+                    blk("RECEIPT_PARTIAL"); _imp_rfrac = _ra["fraction"]
+                    exc("RECEIPT_PARTIAL", "high", b,
+                        f"Goods/services for {b.get('invoice_no')} received only in part (Rs {q(abs(D(b.get('receipt_value') or 0)))} of taxable Rs {q(abs(D(b.get('taxable') or 0)))}); claim-ready limited to the received fraction (Section 16(2)(b), lots proviso).",
+                        "Record complete receipt incl. final lot to claim the balance.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt=partial fraction={_ra['fraction']} s16(2)(b)")
+                elif _ra["status"] != "received":
+                    _code = "RECEIPT_PARTIAL_UNQUANTIFIED" if _ra["status"] == "partial_unquantified" else "RECEIPT_NOT_EVIDENCED"
+                    blk(_code)
+                    exc(_code, "high", b,
+                        f"Receipt of goods/services for {b.get('invoice_no')} is not evidenced (receipt_status={_ra['status']}); Section 16(2)(b) blocks claim-readiness.",
+                        "Record goods/services receipt evidence before claiming.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt={_ra['status']} s16(2)(b)")
             _dec, _ready = _eligibility_decision(row_blockers, key, "import", s_tax, _imp_verified, (b.get("invoice_no") or "").strip())
+            if doc == DOC_INV and _dec["blockers"] and set(_dec["blockers"]) <= {"RECEIPT_PARTIAL"}:
+                _ready = q(_imp_verified * _imp_rfrac)
+                _dec["claim_ready_amount"] = str(q(_ready)); _dec["proportional_gate"] = True
+            if _imp_receipt_prov is not None:
+                _dec["receipt"] = _imp_receipt_prov
+            if doc == DOC_CN:
+                _ready = _imp_verified
+                _dec["claim_ready_amount"] = str(q(_ready))
+                _dec["cn_reduction_always_applies"] = True
+            _dec["s16"] = _s16_prov
+            if _s16_exc_applied: _dec["s16_exception_applied"] = True
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _imp_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
@@ -625,7 +956,35 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 _isd_verified = s_tax
             buckets["isd_verified"] += _isd_verified
             buckets["isd_itc"] += s_tax
+            _isd_receipt_prov, _isd_rfrac = None, Decimal("1")
+            if doc == DOC_INV and _receipt_tracked:
+                _ra = receipt_assessment(b)
+                _isd_receipt_prov = {"tracked": True, "status": _ra["status"], "fraction": str(_ra["fraction"])}
+                if _ra["status"] == "partial":
+                    blk("RECEIPT_PARTIAL"); _isd_rfrac = _ra["fraction"]
+                    exc("RECEIPT_PARTIAL", "high", b,
+                        f"Goods/services for {b.get('invoice_no')} received only in part (Rs {q(abs(D(b.get('receipt_value') or 0)))} of taxable Rs {q(abs(D(b.get('taxable') or 0)))}); claim-ready limited to the received fraction (Section 16(2)(b), lots proviso).",
+                        "Record complete receipt incl. final lot to claim the balance.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt=partial fraction={_ra['fraction']} s16(2)(b)")
+                elif _ra["status"] != "received":
+                    _code = "RECEIPT_PARTIAL_UNQUANTIFIED" if _ra["status"] == "partial_unquantified" else "RECEIPT_NOT_EVIDENCED"
+                    blk(_code)
+                    exc(_code, "high", b,
+                        f"Receipt of goods/services for {b.get('invoice_no')} is not evidenced (receipt_status={_ra['status']}); Section 16(2)(b) blocks claim-readiness.",
+                        "Record goods/services receipt evidence before claiming.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt={_ra['status']} s16(2)(b)")
             _dec, _ready = _eligibility_decision(row_blockers, key, "isd", s_tax, _isd_verified, (b.get("invoice_no") or "").strip())
+            if doc == DOC_INV and _dec["blockers"] and set(_dec["blockers"]) <= {"RECEIPT_PARTIAL"}:
+                _ready = q(_isd_verified * _isd_rfrac)
+                _dec["claim_ready_amount"] = str(q(_ready)); _dec["proportional_gate"] = True
+            if _isd_receipt_prov is not None:
+                _dec["receipt"] = _isd_receipt_prov
+            if doc == DOC_CN:
+                _ready = _isd_verified
+                _dec["claim_ready_amount"] = str(q(_ready))
+                _dec["cn_reduction_always_applies"] = True
+            _dec["s16"] = _s16_prov
+            if _s16_exc_applied: _dec["s16_exception_applied"] = True
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _isd_verified; layer_totals["claim_ready"] += _ready
             results.append({"source": "books", "status": status, "invoice_no": b.get("invoice_no", ""),
                             "supplier_gstin": b.get("supplier_gstin", ""), "supplier_name": b.get("supplier_name", ""),
@@ -774,8 +1133,75 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             elif not gate_applied and status.startswith("MATCHED"):
                 buckets["eligible"] += s_tax; row_verified = s_tax
 
+        _receipt_prov = None
+        _rule37_prov = None
+        _prop_frac = Decimal("1")
+        if doc == DOC_INV:
+            _ra = receipt_assessment(b)
+            if _receipt_tracked:
+                _receipt_prov = {"tracked": True, "status": _ra["status"], "fraction": str(_ra["fraction"])}
+                if _ra["status"] == "partial":
+                    blk("RECEIPT_PARTIAL")
+                    exc("RECEIPT_PARTIAL", "high", b,
+                        f"Goods/services for {b.get('invoice_no')} received only in part (Rs {q(abs(D(b.get('receipt_value') or 0)))} of taxable Rs {q(abs(D(b.get('taxable') or 0)))}); claim-ready limited to the received fraction until the last lot is received (Section 16(2)(b) and lots proviso).",
+                        "Record complete receipt (GRN/service acceptance incl. final lot) to claim the balance.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt=partial fraction={_ra['fraction']} s16(2)(b)")
+                    _prop_frac *= _ra["fraction"]
+                elif _ra["status"] != "received":
+                    _code = "RECEIPT_PARTIAL_UNQUANTIFIED" if _ra["status"] == "partial_unquantified" else "RECEIPT_NOT_EVIDENCED"
+                    blk(_code)
+                    exc(_code, "high", b,
+                        f"Receipt of goods/services for {b.get('invoice_no')} is not evidenced (receipt_status={_ra['status']}); Section 16(2)(b) blocks claim-readiness until receipt is recorded.",
+                        "Record goods/services receipt evidence (GRN/service acceptance; deemed receipt per Explanation incl. Circular 241/35/2024-GST EXW handover where applicable).", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt={_ra['status']} s16(2)(b)")
+            else:
+                _receipt_prov = {"tracked": False, "status": "NOT_TRACKED"}
+                _receipt_untracked_count += 1
+            if not truthy(b.get("rcm_flag")):
+                _r37 = rule37_assessment(b, _claim_date, total_b)
+                _rule37_prov = {kk: (str(vv) if isinstance(vv, Decimal) else vv) for kk, vv in _r37.items()}
+                _rule37_prov["tracked"] = _payment_tracked
+                if _payment_tracked and _r37["status"] == "reversal_due" and row_verified:
+                    blk("RULE37_REVERSAL")
+                    _rev_amt = q(abs(row_verified) * (Decimal("1") - _r37["paid_fraction"]))
+                    _rule37_reversal_total += _rev_amt
+                    exc("RULE37_REVERSAL", "high", b,
+                        f"ITC availed on {b.get('invoice_no')} (invoice {_r37.get('invoice_date')}, 180-day deadline {_r37.get('deadline_180d')}): Rs {_r37.get('unpaid_amount')} of value+tax remains unpaid at evaluation {_claim_date.isoformat() if _claim_date else 'UNAVAILABLE'}; proportionate ITC of Rs {_rev_amt} must be paid/reversed in GSTR-3B under Rule 37 (re-avail on subsequent payment).",
+                        "Pay the supplier value+tax or reverse the proportionate ITC; record payment evidence to re-avail.", "staff", True,
+                        f"books:{b.get('invoice_no')} rule37 unpaid={_r37.get('unpaid_amount')} reversal={_rev_amt} deadline180={_r37.get('deadline_180d')}")
+                    _prop_frac *= _r37["paid_fraction"]
+                elif _payment_tracked and _r37["status"] == "invalid_amount" and row_verified:
+                    blk("RULE37_PAYMENT_DATA_INVALID")
+                    exc("RULE37_PAYMENT_DATA_INVALID", "high", b,
+                        f"Payment tracking data for {b.get('invoice_no')} is unparseable (paid_amount={b.get('paid_amount')!r}); the Rule 37 position cannot be evaluated (fail closed).",
+                        "Correct the paid_amount recorded for this invoice.", "staff", True,
+                        f"books:{b.get('invoice_no')} rule37_paid_amount_invalid")
+
+        if doc == DOC_CN and status != "AMENDED_SUPERSEDED":
+            # A credit note's reduction ALWAYS applies to potential/verified/
+            # claim-ready layers; its blockers still raise exceptions and block
+            # approval, but never zero the reduction (F-1).
+            row_potential = s_tax
+            row_verified = s_tax
         _dec, _ready = _eligibility_decision(row_blockers, key, "rcm" if truthy(b.get("rcm_flag")) else "normal",
                                              row_potential, row_verified, (b.get("invoice_no") or "").strip())
+        if doc == DOC_CN and status != "AMENDED_SUPERSEDED":
+            _ready = row_verified
+            _dec["claim_ready_amount"] = str(q(_ready))
+            _dec["cn_reduction_always_applies"] = True
+        if doc == DOC_INV and _dec["blockers"] and set(_dec["blockers"]) <= {"RECEIPT_PARTIAL", "RULE37_REVERSAL"}:
+            # Gate 6 proportional gates: ONLY these blockers present (post
+            # resolution filtering) -> claim-ready limited to the received /
+            # paid fraction. Any other blocker keeps ready at 0 (binary gate).
+            _ready = q(row_verified * _prop_frac)
+            _dec["claim_ready_amount"] = str(q(_ready))
+            _dec["proportional_gate"] = True
+        if _receipt_prov is not None:
+            _dec["receipt"] = _receipt_prov
+        if _rule37_prov is not None:
+            _dec["rule37"] = _rule37_prov
+        _dec["s16"] = _s16_prov
+        if _s16_exc_applied: _dec["s16_exception_applied"] = True
         layer_totals["potential"] += row_potential
         layer_totals["evidence_verified"] += row_verified
         layer_totals["claim_ready"] += _ready
@@ -823,6 +1249,9 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         "potential_eligibility": {k: str(q(v)) for k, v in buckets.items()},
         "itc_at_risk": str(q(book_reported - claim_ready)),
         "ca_approved_itc": None,
+        "rule37_reversal_amount": str(q(_rule37_reversal_total)),
+        "rule37_tracked": _payment_tracked, "receipt_tracked": _receipt_tracked,
+        "receipt_not_tracked_count": _receipt_untracked_count,
         "rule_set_version": RULE_SET_VERSION, "rule_set_effective": RULE_SET_EFFECTIVE,
         "eligibility_basis": "preliminary_rule_based_potential_NOT_legal_entitlement",
         "provenance": "per-invoice evidence strings on every result; IMS/category provenance recorded per matched row",

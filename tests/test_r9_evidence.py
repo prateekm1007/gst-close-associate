@@ -11,10 +11,17 @@ BOOKS = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,to
          "RCM-9,2026-11-01,29AAKCB9012C3ZR,KA Supplier,10000.00,900.00,900.00,0.00,11800.00,18,29,Y,Y,CH-2026-999\n")
 PORTAL = ("invoice_no,date,supplier_gstin,supplier_name,taxable,cgst,sgst,igst,total,gst_rate,place_of_supply,ims_applicable,itc_category_applicable\n"
           "RCM-9,2026-11-01,29AAKCB9012C3ZR,KA Supplier,10000.00,900.00,900.00,0.00,11800.00,18,29,N,N\n")
-PDF = (b"%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n"
-       b"2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n"
-       b"3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]>>endobj\n"
-       b"trailer<</Root 1 0 R>>\nstartxref\n0\n%%EOF\n")
+def _valid_pdf():
+    import io as _io
+    from pypdf import PdfWriter
+    _w = PdfWriter()
+    _w.add_blank_page(612, 792)
+    _buf = _io.BytesIO()
+    _w.write(_buf)
+    return _buf.getvalue()
+
+
+PDF = _valid_pdf()
 
 
 class TestR9EvidenceAtUse(unittest.TestCase):

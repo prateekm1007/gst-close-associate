@@ -6,6 +6,26 @@ _MFA_SECRETS = {}
 _LOGIN_LOCK = threading.Lock()
 
 
+def valid_pdf_bytes():
+    """Genuinely valid 1-page PDF via pypdf (R10 corrective §4: evidence PDFs
+    must fully parse; marker-only handcrafted bytes no longer qualify)."""
+    import io as _io
+    from pypdf import PdfWriter
+    _w = PdfWriter()
+    _w.add_blank_page(612, 792)
+    _buf = _io.BytesIO()
+    _w.write(_buf)
+    return _buf.getvalue()
+
+
+def valid_jpeg_bytes():
+    import io as _io
+    from PIL import Image
+    _buf = _io.BytesIO()
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(_buf, format="JPEG")
+    return _buf.getvalue()
+
+
 def upload_verified_evidence(client, job, exc_id, text=b"supplier confirmation evidence", verifier=None):
     """Upload with `client`, verify with `verifier` (defaults to client).
     R5 four-eyes: high-risk types require verifier != uploader - pass a second
@@ -133,6 +153,15 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(code, 422)
 
     def test_resolve_all_then_approve_file_package(self):
+        # Self-contained (N-2): perform the follow-up loop in this test rather
+        # than depending on test_followup_loop_never_resolves_on_note_alone
+        # having recorded the client reply earlier in the same DB.
+        code, data = self.ca.call("POST", f"/api/jobs/{JOB}/request-documents", {"channel": "whatsapp"})
+        self.assertEqual(code, 200, data)
+        code, data = self.ca.call("POST", f"/api/jobs/{JOB}/client-reply",
+                                  {"note": "Supplier confirmed corrections",
+                                   "event_id": "evt-resolve-self-contained", "evidence_ref": ""})
+        self.assertEqual(code, 200, data); self.assertEqual(data["resolved"], 0)
         _, detail = self.ca.call("GET", f"/api/jobs/{JOB}")
         for e in detail["exceptions"]:
             if e["status"] in ("open", "awaiting_verification"):

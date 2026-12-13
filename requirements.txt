@@ -1,3 +1,9 @@
-# Server core: Python 3.10+ stdlib only.
+# Server core: Python 3.11+ stdlib only (3.10 EOL Oct 2026; Pillow 13 secure
+# releases require >=3.11 — see R10 corrective note in docs/history/R10_REPORT.md §15).
 # Optional, only for AES-256-GCM encrypted backups (backup.py --passphrase/--key-file):
 cryptography>=42
+# Evidence document validation (R10 corrective §4): genuine PDF parsing and
+# image decoding. The server fails closed (purpose-specific evidence rejected)
+# if these are unavailable - see _validate_document_structure in server.py.
+pypdf>=6.0,<7
+Pillow>=13.0,<14

@@ -115,13 +115,52 @@ class TestBackupR5(unittest.TestCase):
         r = self._cli("--out", os.path.join(blocker, "sub"), "--key-file", self.key)
         self.assertNotEqual(r.returncode, 0)
         self.assertFalse(os.path.exists(os.path.join(blocker, "sub")))
+        # Self-contained (N-2): create this test's OWN encrypted backup instead
+        # of depending on test_cli_default_db_path... having populated backups/.
+        own_backups = os.path.join(self.tmp, "backups-writefail")
+        r = self._cli("--out", own_backups, "--key-file", self.key)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # decrypt output path is a directory -> fails cleanly, no staged tmp left beside it
-        enc = [f for f in os.listdir(os.path.join(self.tmp, "backups")) if f.endswith(".db.enc")][0]
+        enc = [f for f in os.listdir(own_backups) if f.endswith(".db.enc")][0]
         out_dir = os.path.join(self.tmp, "decrypt-out-dir"); os.makedirs(out_dir, exist_ok=True)
-        r = self._cli("--decrypt", os.path.join(self.tmp, "backups", enc), "--out", out_dir, "--key-file", self.key)
+        r = self._cli("--decrypt", os.path.join(own_backups, enc), "--out", out_dir, "--key-file", self.key)
         self.assertNotEqual(r.returncode, 0)
         leftovers = [f for f in os.listdir(self.tmp) if ".tmp-" in f]
         self.assertEqual(leftovers, [])
+
+    def test_manifest_publish_failure_removes_backup_and_temps(self):
+        # R10 §18: if the backup publishes but the MANIFEST publish fails, the
+        # published backup is removed (never a manifest-less "successful" backup),
+        # all temp files are cleaned, and the configured snapshot temp dir is empty.
+        import backup as backup_mod
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        out_dir = os.path.join(self.tmp, "backups_manifestfail")
+        snap_tmp = os.path.join(self.tmp, "snap-temps")
+        os.makedirs(snap_tmp, exist_ok=True)
+        real_replace = os.replace
+        calls = {"n": 0}
+        def flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:  # 1st = backup publish (ok), 2nd = manifest publish (injected failure)
+                raise OSError("injected manifest publish failure")
+            return real_replace(src, dst)
+        args = SimpleNamespace(db=self.db, out=out_dir, key_file=self.key, passphrase=None,
+                               production=False, allow_plaintext=False)
+        old_env = os.environ.get("GST_TEMP_DIR")
+        os.environ["GST_TEMP_DIR"] = snap_tmp
+        try:
+            with patch.object(os, "replace", flaky_replace):
+                with self.assertRaises(OSError):
+                    backup_mod.do_backup(args)
+        finally:
+            if old_env is None:
+                os.environ.pop("GST_TEMP_DIR", None)
+            else:
+                os.environ["GST_TEMP_DIR"] = old_env
+        leftovers = os.listdir(out_dir) if os.path.isdir(out_dir) else []
+        self.assertEqual(leftovers, [], f"manifest-less backup/temp leftovers remain: {leftovers}")
+        self.assertEqual(os.listdir(snap_tmp), [])  # snapshot temp cleaned on the failure path too
 
     def test_env_backup_dir_and_temp_dir_without_overrides(self):
         import app_config

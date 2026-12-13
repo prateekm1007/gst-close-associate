@@ -6,7 +6,7 @@ import gst_engine as e
 
 MH = "27AAKCS1234A1ZS"
 def row(inv, taxable="10000", cgst="900", sgst="900", igst="0", total="11800", **kw):
-    r = {"invoice_no": inv, "supplier_gstin": MH, "supplier_name": "S", "taxable": taxable,
+    r = {"invoice_no": inv, "date": "2026-11-05", "supplier_gstin": MH, "supplier_name": "S", "taxable": taxable,
          "cgst": cgst, "sgst": sgst, "igst": igst, "cess": "0", "gst_rate": "18", "total": total,
          "place_of_supply": "27"}
     r.update(kw)

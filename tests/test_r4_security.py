@@ -170,11 +170,18 @@ class TestR4Security(unittest.TestCase):
         self.assertEqual(out["evidence_deleted"], 0)
         c.execute("UPDATE clients SET legal_hold=0 WHERE id='cl-acme'")
         c.commit()
+        # R10 §1 (Section 36 supersedes R4 document-only expiry): the parent job
+        # (2026-11) is statutorily protected for 72 months past its annual-return
+        # due date, so an expired document `retention_until` alone still cannot
+        # delete evidence whose job remains protected.
         out = server.retention_sweep(c)
-        self.assertGreaterEqual(out["evidence_deleted"], 1)
+        self.assertEqual(out["evidence_deleted"], 0)
+        self.assertIn("protected_jobs_retained", out)  # open jobs are not purge candidates; evidence preservation is the assertion
         gone = c.execute("SELECT COUNT(*) n FROM evidence_documents WHERE id=?", (evidence_id,)).fetchone()["n"]
+        job_alive = c.execute("SELECT COUNT(*) n FROM jobs WHERE id=?", (job,)).fetchone()["n"]
         c.close()
-        self.assertEqual(gone, 0)
+        self.assertEqual(gone, 1)
+        self.assertEqual(job_alive, 1)
 
 
 if __name__ == "__main__":
