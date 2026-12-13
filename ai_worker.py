@@ -70,8 +70,12 @@ _PII_FIELD_KEYS = {
     "pan", "aadhaar", "aadhar", "bank_account", "bankaccount", "account_no",
     "account_number", "ifsc", "phone", "mobile", "email", "email_address",
     "contact_phone", "contact_email", "password", "secret", "token",
+    # Named parties (corrective F-12): customer/supplier/contact/party names
+    "customer_name", "supplier_name", "contact_name", "contact_person",
+    "party_name", "buyer_name", "seller_name", "consignee_name", "ship_to_name",
 }
-_PII_FIELD_SUBSTRINGS = ("bank_account", "account_no", "aadhaar", "aadhar")
+_PII_FIELD_SUBSTRINGS = ("bank_account", "account_no", "aadhaar", "aadhar",
+                         "customer_name", "supplier_name", "contact_name", "party_name")
 
 
 def _is_pii_key(k):

@@ -9,7 +9,12 @@ client follow-ups, resumes interrupted work when clients reply, and presents a
 It is *not* a chatbot, task tracker or reminder tool. It owns completion of the
 monthly GST close workflow; a human CA owns professional judgement.
 
-## Run it (zero installs, Python 3.11+ stdlib only)
+## Run it (Python 3.11+; `pip install -r requirements.txt` — cryptography, pypdf, Pillow)
+
+The server core is stdlib-only, but evidence validation genuinely parses PDFs
+(pypdf) and images (Pillow), and backups use AES-256-GCM (cryptography) — all
+three are required installs from `requirements.txt`; without pypdf/Pillow,
+purpose-specific evidence is rejected fail-closed.
 
 ```powershell
 cd gst-close-associate
@@ -64,7 +69,7 @@ Encryption gate: `python encryption_check.py --data-dir <dir> --db-path $GST_DB_
 ## Verify
 
 ```powershell
-python -m unittest discover -s tests -v   # 102 tests: engine, auth, workflow, comms, encryption, evidence, AI, backup, E2E, pilot
+python -m unittest discover -s tests -v   # 254 tests: engine, eligibility, auth, evidence, comms, imports, backup, audit, AI, E2E, pilot, corrective rounds
 ```
 
 Tests prove the load-bearing claims, not just the happy path: tenant isolation
@@ -120,7 +125,7 @@ audit_verify.py    standalone hash-chain + checkpoint-prefix verifier
 encryption_check.py deployment gate over actual resolved DB/WAL/evidence/temp/backup/key paths
 pilot_harness.py   SYNTHETIC pilot metrics runner (never customer evidence)
 sample_data/       purchase_register.csv · gstr2b.csv · golden_*.csv (+ GOLDEN_SHA256.txt) · invoice_text.txt
-tests/             102 tests: engine, eligibility, auth, evidence, comms, imports, backup, audit, AI, E2E, pilot
+tests/             254 tests: engine, eligibility, auth, evidence, comms, imports, backup, audit, AI, E2E, pilot, corrective rounds
 ```
 
 Data model: `firms, users, clients, jobs, invoices(books|gstr2b|gstr2bq), documents,
