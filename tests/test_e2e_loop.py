@@ -1,18 +1,24 @@
-"""Priority 6: complete unattended GST close loop through production API
-entry points and fake external providers (SYNTHETIC data only).
+"""Priority 6 / Gate 4: complete unattended GST close loop through production
+API entry points and fake external providers (SYNTHETIC data only; fake
+communications provider + fake HTTP AI provider — no real WhatsApp/email,
+model, or GST-portal integration is claimed).
 
-Onboarding -> period job -> ingestion (incl. quarantine) -> deterministic
-matching/eligibility -> AI explanations (bounded: explain only) -> scheduler
-dispatch (no manual queue trigger) -> webhook client response -> evidence
-verify/substantive review -> resolution -> CA approval snapshot -> filing
-acknowledgement (NOT a portal submission) -> workpaper package -> audit chain.
-Recovery boundaries exercised: stale-claim dispatch recovery + duplicate
-webhook dedupe. Human interventions are counted, not hidden.
+Onboarding -> SCHEDULER-created period job -> ingestion (incl. quarantine) ->
+deterministic matching/eligibility -> AI explanations via the injected fake
+HTTP provider (bounded: explain only; wire bytes captured and redaction
+verified) -> scheduler dispatch (no manual queue trigger) -> webhook client
+response -> evidence verify/substantive review -> resolution -> corrected
+portal data -> ZERO blocking exceptions -> CA approval through the NORMAL
+gate (no override) -> filing acknowledgement (NOT a portal submission) ->
+workpaper package -> audit chain. Recovery boundaries exercised:
+stale-claim dispatch recovery + duplicate webhook dedupe + idempotent chase
+replay. Human interventions are counted, not hidden.
 """
 import base64, hashlib, hmac, json, os, sys, tempfile, threading, unittest, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import ai_worker
 import server
 from test_api import Client, CA, STAFF, valid_pdf_bytes
 
@@ -27,6 +33,13 @@ PORTAL = HDR + (
     "E2E-1,2026-11-05,27AAKCS1234A1ZS,MH Supplier,100000.00,9000.00,9000.00,0.00,118000.00,18,27,accepted,available,Y,Y\n"
     "E2E-2,2026-11-06,27AAKCS1234A1ZS,MH Supplier,50000.00,4500.00,4500.00,0.00,54000.00,18,27,accepted,available,Y,Y\n"
 )
+# Corrected portal re-export after the supplier correction evidenced by the
+# client: E2E-2 total now matches books (59000.00) and E2E-3 is present.
+PORTAL_CORRECTED = HDR + (
+    "E2E-1,2026-11-05,27AAKCS1234A1ZS,MH Supplier,100000.00,9000.00,9000.00,0.00,118000.00,18,27,accepted,available,Y,Y\n"
+    "E2E-2,2026-11-06,27AAKCS1234A1ZS,MH Supplier,50000.00,4500.00,4500.00,0.00,59000.00,18,27,accepted,available,Y,Y\n"
+    "E2E-3,2026-11-07,27AAKCS1234A1ZS,MH Supplier,20000.00,1800.00,1800.00,0.00,23600.00,18,27,accepted,available,Y,Y\n"
+)
 
 
 class FakeProvider(BaseHTTPRequestHandler):
@@ -40,6 +53,26 @@ class FakeProvider(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(b'{"id":"prov-e2e-1","status":"DELIVERED"}')
 
 
+class FakeAIProvider(BaseHTTPRequestHandler):
+    """Fake OpenAI-compatible HTTP provider (Gate 4): captures raw wire bytes
+    so the test can prove PII/GSTIN redaction at the provider boundary."""
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.server.captured_ai.append(body)
+        reply = {"choices": [{"message": {"content": json.dumps(
+            {"explanation": "Amount mismatch between books and GSTR-2B; obtain corrected supplier reporting (Section 16(2) conditions).",
+             "citations": ["gst-act-s16"], "confidence": 0.9,
+             "next_action": "request_document_or_clarification"})}}]}
+        raw = json.dumps(reply).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers(); self.wfile.write(raw)
+
+
 class TestE2ELoop(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -50,6 +83,8 @@ class TestE2ELoop(unittest.TestCase):
             "WEBHOOK_SECRET": server.WEBHOOK_SECRET,
             "PROVIDER_SECRET": server.PROVIDER_SECRET,
             "urls": dict(server.PROVIDER_URLS),
+            "AI_WORKER": server.AI_WORKER,
+            "GST_AI_ALLOW_HTTP": os.environ.get("GST_AI_ALLOW_HTTP"),
         }
         server.WEBHOOK_SECRET = "e2e-webhook-secret"
         server.PROVIDER_SECRET = "provider-secret"
@@ -63,15 +98,29 @@ class TestE2ELoop(unittest.TestCase):
         threading.Thread(target=cls.provider.serve_forever, daemon=True).start()
         server.PROVIDER_URLS["email"] = f"http://127.0.0.1:{cls.pport}/send"
         server.PROVIDER_URLS["whatsapp"] = f"http://127.0.0.1:{cls.pport}/send"
+        # Gate 4: inject a fake HTTP AI provider (no real credentials/model).
+        cls.ai_provider = ThreadingHTTPServer(("127.0.0.1", 0), FakeAIProvider)
+        cls.ai_provider.captured_ai = []
+        cls.aiport = cls.ai_provider.server_address[1]
+        threading.Thread(target=cls.ai_provider.serve_forever, daemon=True).start()
+        os.environ["GST_AI_ALLOW_HTTP"] = "1"  # localhost fake provider only
+        server.AI_WORKER = ai_worker.AIWorker(ai_worker.HttpProvider(
+            url=f"http://127.0.0.1:{cls.aiport}/v1/chat/completions", api_key="fake-e2e-key"))
         cls.ca = Client(cls.port); cls.ca.login(*CA)
         cls.ca2 = Client(cls.port); cls.ca2.login("ca2@sharmaca.in", "SharmaCA2@123")
         cls.staff = Client(cls.port); cls.staff.login(*STAFF)
 
     @classmethod
     def tearDownClass(cls):
+        server.AI_WORKER = cls._saved["AI_WORKER"]
+        if cls._saved["GST_AI_ALLOW_HTTP"] is None:
+            os.environ.pop("GST_AI_ALLOW_HTTP", None)
+        else:
+            os.environ["GST_AI_ALLOW_HTTP"] = cls._saved["GST_AI_ALLOW_HTTP"]
         server.PROVIDER_URLS.update(cls._saved["urls"])
         server.PROVIDER_SECRET = cls._saved["PROVIDER_SECRET"]
         server.WEBHOOK_SECRET = cls._saved["WEBHOOK_SECRET"]
+        cls.ai_provider.shutdown(); cls.ai_provider.server_close()
         cls.provider.shutdown(); cls.provider.server_close()
         cls.srv.shutdown(); cls.srv.server_close()
 
@@ -87,17 +136,31 @@ class TestE2ELoop(unittest.TestCase):
             c.close()
 
     def test_a_complete_unattended_gst_loop(self):
-        # 1) onboarding + automatic period job
+        # 1) onboarding + SCHEDULER-created period job (Gate 4: NO manual
+        # POST /api/jobs — the scheduler entry creates the current-period job)
+        client_gstin = server.legal_gstin("27AABCZ1212J1Z")
+        _cy, _cm = map(int, server.current_period().split("-"))
+        _prev_period = f"{_cy}-{_cm - 1:02d}" if _cm > 1 else f"{_cy - 1}-12"
         code, d = self.ca.call("POST", "/api/clients",
-                               {"name": "E2E Loop Co", "gstin": server.legal_gstin("27AABCZ1212J1Z"),
+                               {"name": "E2E Loop Co", "gstin": client_gstin,
                                 "state_code": "27", "contact_email": "accounts@e2eloop.example",
-                                "contact_phone": "+919000000001"})
+                                "contact_phone": "+919000000001",
+                                # onboarding creates ONLY this past-period job; the
+                                # current-period job must come from the scheduler
+                                "period": _prev_period})
         self.assertEqual(code, 201, d)
         cid = d["client_id"]
         period = server.current_period()
-        code, d = self.ca.call("POST", "/api/jobs", {"client_id": cid, "period": period})
-        self.assertEqual(code, 201, d)
-        job = d["job_id"]
+        self._tick()  # scheduler entry point: ensure_period_jobs creates the job
+        c = server.conn()
+        job_row = c.execute("SELECT id FROM jobs WHERE client_id=? AND period=?", (cid, period)).fetchone()
+        c.close()
+        self.assertIsNotNone(job_row, "scheduler did not auto-create the current-period job")
+        job = job_row["id"]
+        c = server.conn()
+        auto_audit = c.execute("SELECT COUNT(*) n FROM audit_log WHERE action='job_created_auto' AND job_id=?", (job,)).fetchone()["n"]
+        c.close()
+        self.assertGreaterEqual(auto_audit, 1)
         # assign staff so evidence/resolution actors can work the job
         c = server.conn()
         staff_id = c.execute("SELECT id FROM users WHERE email=?", (STAFF[0],)).fetchone()[0]
@@ -128,10 +191,20 @@ class TestE2ELoop(unittest.TestCase):
         excs = {e["invoice_no"]: e for e in det["exceptions"] if e["status"] == "open"}
         self.assertIn("E2E-2", excs)
         self.assertIn("E2E-3", excs)
-        # 4) AI explains (bounded): citations resolve, decision recorded, nothing resolved by AI
+        # 4) AI explains (bounded, Gate 4): fake HTTP provider wired in,
+        # citations resolve, decision recorded, eligibility UNCHANGED, nothing
+        # resolved/approved by AI; raw GSTINs never reach the provider wire.
+        _before_claim = det["summary"]["claim_ready_amount"]
         code, data = self.ca.call("POST", f"/api/jobs/{job}/ai/explain", {"exception_id": excs["E2E-2"]["id"]})
         self.assertEqual(code, 200, data)
         self.assertTrue(data["ai"]["citations"])
+        self.assertTrue(data["ai"].get("accepted"), data["ai"])
+        self.assertGreaterEqual(len(self.ai_provider.captured_ai), 1)
+        for _wire in self.ai_provider.captured_ai:
+            _txt = _wire.decode("utf-8", "replace")
+            self.assertNotIn(MH, _txt)
+            self.assertNotIn(client_gstin, _txt)
+            self.assertNotIn(MH.lower(), _txt.lower())
         c = server.conn()
         n_ai = c.execute("SELECT COUNT(*) n FROM ai_decisions WHERE job_id=?", (job,)).fetchone()["n"]
         c.close()
@@ -139,6 +212,7 @@ class TestE2ELoop(unittest.TestCase):
         _, det = self.ca.call("GET", f"/api/jobs/{job}")
         still_open = {e["invoice_no"] for e in det["exceptions"] if e["status"] == "open"}
         self.assertIn("E2E-2", still_open)  # AI did not resolve
+        self.assertEqual(det["summary"]["claim_ready_amount"], _before_claim)  # AI changed no eligibility
         # 5) client chase queued by API, delivered by SCHEDULER tick (no manual trigger),
         #    with stale-claim crash recovery first
         code, data = self.ca.call("POST", f"/api/jobs/{job}/request-documents", {"channel": "email"},
@@ -198,22 +272,27 @@ class TestE2ELoop(unittest.TestCase):
         # 8) E2E-3 still blocks approval until its portal row arrives
         code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "early"})
         self.assertEqual(code, 409, data)
-        portal3 = HDR + "E2E-3,2026-11-07,27AAKCS1234A1ZS,MH Supplier,20000.00,1800.00,1800.00,0.00,23600.00,18,27,accepted,available,Y,Y\n"
+        # Corrected full portal re-export (supplier corrected E2E-2; E2E-3 now
+        # reported): rerun must leave ZERO blocking exceptions and the exact
+        # hand-calculated claim-ready total 18000 + 9000 + 3600 = 30600.00.
         code, d = self.ca.call("POST", f"/api/jobs/{job}/upload",
-                               {"kind": "gstr2b", "filename": "portal2.csv", "content_text": portal3})
-        self.assertEqual(code, 200, d)
-        # NOTE: second portal upload replaces source rows; re-upload full portal to keep E2E-1/2
-        code, d = self.ca.call("POST", f"/api/jobs/{job}/upload",
-                               {"kind": "gstr2b", "filename": "portal_full.csv", "content_text": PORTAL + portal3.split("\n", 1)[1]})
+                               {"kind": "gstr2b", "filename": "portal_corrected.csv", "content_text": PORTAL_CORRECTED})
         self.assertEqual(code, 200, d)
         _, det = self.ca.call("GET", f"/api/jobs/{job}")
-        # amount mismatch on E2E-2 was resolved with evidence; amount mismatch blocker
-        # may persist as resolved_blockers handling in rerun — claim-ready must be >0
-        self.assertGreater(float(det["summary"]["claim_ready_amount"]), 0)
-        # 9) CA approval snapshot + filing acknowledgement + close (CA boundary)
-        code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "approve e2e package", "override": True})
+        _open_blocking = [e for e in det["exceptions"] if e["status"] == "open" and e.get("blocks_filing")]
+        self.assertEqual(_open_blocking, [], _open_blocking)
+        self.assertEqual(det["summary"]["claim_ready_amount"], "30600.00")
+        # 9) CA approval through the NORMAL gate (Gate 4: NO override) +
+        # filing acknowledgement + close (CA boundary)
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "approve e2e package"})
         self.assertEqual(code, 200, data)
         self.assertTrue(data.get("package_hash"))
+        self.assertEqual(data.get("blocking_overridden"), 0)
+        c = server.conn()
+        _appr = c.execute("SELECT override_used FROM approvals WHERE job_id=? ORDER BY created_at DESC LIMIT 1", (job,)).fetchone()
+        c.close()
+        self.assertIsNotNone(_appr)
+        self.assertEqual(_appr["override_used"], 0)  # normal gate, no override (Gate 4)
         code, data = self.ca.call("POST", f"/api/jobs/{job}/record-filing", {"acknowledgement": "ACK-E2E-1"})
         self.assertEqual(code, 200, data)
         self.assertIn("does not by itself prove portal submission", data.get("note", ""))
