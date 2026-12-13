@@ -11,7 +11,9 @@ Demo users (seeded, change before any real deployment):
   staff@sharmaca.in / Staff@12345 (staff; assigned Acme + Verde only)
   ca@patelassociates.in / PatelCA@123 (CA, Patel Associates)
 """
-import argparse, base64, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, ssl, struct, sys, threading, time, urllib.error, urllib.request, uuid
+import argparse, base64, contextvars, csv, hashlib, hmac, io, json, os, re, secrets, sqlite3, ssl, struct, sys, threading, time, urllib.error, urllib.request, uuid
+
+_IDEM_CTX = contextvars.ContextVar("idem_key", default="")
 
 # Provider-independent communications config (Rule 7). Empty URL/secret means
 # "no provider configured": messages stay queued, honestly undelivered.
@@ -39,6 +41,46 @@ def _is_production_mode():
     also honours GST_ENV=production) OR the env var alone. Every production
     gate (startup, webhook fallback, provider HTTPS) reads this one helper."""
     return bool(PRODUCTION_MODE) or os.environ.get("GST_ENV") == "production"
+
+
+def _webhook_encryption_key():
+    raw = os.environ.get("GST_WEBHOOK_SECRET_ENCRYPTION_KEY", "")
+    try:
+        key = bytes.fromhex(raw) if raw else b""
+        return key if len(key) == 32 else None
+    except Exception:
+        return None
+
+
+def _encrypt_webhook_secret(secret):
+    """AES-256-GCM at-rest form enc1:<nonce_hex>:<b64ct>, or None if no key."""
+    key = _webhook_encryption_key()
+    if not key:
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+        _nonce = os.urandom(12)
+        _ct = _AESGCM(key).encrypt(_nonce, str(secret).encode(), b"whsec")
+        return f"enc1:{_nonce.hex()}:{base64.b64encode(_ct).decode()}"
+    except Exception:
+        return None
+
+
+def _decrypt_webhook_secret(stored):
+    """Resolve stored form: enc1: decrypts (fail-closed '' on error); legacy
+    plaintext passes through only as a migration tolerance (rotations rewrite)."""
+    s = str(stored or "")
+    if not s.startswith("enc1:"):
+        return s
+    try:
+        _nonce_hex, _ct_b64 = s[5:].split(":", 1)
+        key = _webhook_encryption_key()
+        if not key:
+            return ""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+        return _AESGCM(key).decrypt(bytes.fromhex(_nonce_hex), base64.b64decode(_ct_b64), b"whsec").decode()
+    except Exception:
+        return ""
 
 
 def _provider_scheme(url):
@@ -380,33 +422,39 @@ def _idem_reconcile(c, firm_id, key, endpoint, data=None, claimed_at=""):
             return None
         return {"evidence_id": _doc["id"], "sha256": _doc["sha256"], "version": _doc["version"], "reconciled": True}
     if _action == "approve":
-        _ap = c.execute("SELECT * FROM approvals WHERE job_id=? AND firm_id=? AND created_at>=? ORDER BY created_at DESC LIMIT 1",
-                        (_jid, firm_id, claimed_at)).fetchone()
+        _ap = c.execute("SELECT * FROM approvals WHERE job_id=? AND firm_id=? AND idem_key=? ORDER BY created_at DESC LIMIT 1",
+                        (_jid, firm_id, key)).fetchone()
         if not _ap:
             return None
         return {"approved": True, "status": "approved", "package_hash": _ap["package_hash"],
                 "blocking_overridden": _ap["override_used"], "reconciled": True}
     if _action == "record-filing":
-        if _job and _job["filing_ack"] and _job["status"] in ("filed", "closed"):
-            return {"filed_recorded": True, "acknowledgement": _job["filing_ack"], "status": "filed",
+        _rcpt = c.execute("SELECT detail FROM audit_log WHERE firm_id=? AND job_id=? AND idem_key=? AND action='filing_acknowledgement_recorded' ORDER BY id DESC LIMIT 1",
+                          (firm_id, _jid, key)).fetchone()
+        if _rcpt:
+            return {"filed_recorded": True, "acknowledgement": _rcpt["detail"], "status": "filed",
                     "note": "Acknowledgement recorded; this does not by itself prove portal submission.",
                     "reconciled": True}
         return None
     if _action == "close":
-        if _job and _job["status"] == "closed":
+        _rcpt = c.execute("SELECT 1 FROM audit_log WHERE firm_id=? AND job_id=? AND idem_key=? AND action='job_closed' LIMIT 1",
+                          (firm_id, _jid, key)).fetchone()
+        if _rcpt and _job and _job["status"] == "closed":
             return {"closed": True, "status": "closed", "reconciled": True}
         return None
     if _action == "resolve-exception":
         _eid = _data.get("exception_id") or ""
-        if not _eid:
+        _rcpt = c.execute("SELECT 1 FROM audit_log WHERE firm_id=? AND job_id=? AND idem_key=? AND action='exception_resolved' LIMIT 1",
+                          (firm_id, _jid, key)).fetchone()
+        if not _eid or not _rcpt:
             return None
-        _ex = c.execute("SELECT * FROM exceptions WHERE id=? AND job_id=?", (_eid, _jid)).fetchone()
-        if _ex and _ex["status"] == "resolved" and str(_ex["resolved_at"] or "") >= claimed_at:
+        _ex = c.execute("SELECT * FROM exceptions WHERE id=? AND job_id=? AND status='resolved'", (_eid, _jid)).fetchone()
+        if _ex:
             return {"resolved": True, "status": _job["status"] if _job else None, "reconciled": True}
         return None
     if _action in ("run-reconciliation", "retry-reconciliation"):
-        _run = c.execute("SELECT * FROM recon_runs WHERE job_id=? AND firm_id=? AND created_at>=? ORDER BY created_at DESC LIMIT 1",
-                         (_jid, firm_id, claimed_at)).fetchone()
+        _run = c.execute("SELECT * FROM recon_runs WHERE job_id=? AND firm_id=? AND idem_key=? ORDER BY created_at DESC LIMIT 1",
+                         (_jid, firm_id, key)).fetchone()
         if not _run:
             return None
         try:
@@ -480,8 +528,11 @@ def _idem_claim(c, firm_id, key, endpoint, req_hash, data=None):
             if _existing is not None:
                 _kind, _val = _existing
                 if _kind == "reclaimable":
-                    c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
-                              (firm_id, key, endpoint))
+                    # CAS reclaim (F-2): delete only the exact expired generation
+                    # just read; a concurrent reclaimer loses with 0 rows and
+                    # re-reads the winner's claim on the next loop iteration.
+                    _cur = c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=? AND claim_token=?",
+                                     (firm_id, key, endpoint, _val["claim_token"] or ""))
                     c.commit()
                     continue
                 return _kind, _val
@@ -817,12 +868,17 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
     if data.get("filing_ack") and not data.get("acknowledgement"):
         data["acknowledgement"] = data["filing_ack"]
     inv = None
-    for r in c.execute("SELECT * FROM invoices WHERE job_id=? AND source='books'", (job_id,)):
-        if gst_engine.match_key({k: r[k] for k in r.keys()}) == ikey:
-            inv = r
-            break
-    if inv is None:
+    if ikey:
+        for r in c.execute("SELECT * FROM invoices WHERE job_id=? AND source='books'", (job_id,)):
+            if gst_engine.match_key({k: r[k] for k in r.keys()}) == ikey:
+                inv = r
+                break
+        if inv is None:
+            return "invoice not found in this job's books"
+    elif purpose not in ("STATUTORY_DATE", "S16_EXCEPTION"):
         return "invoice not found in this job's books"
+    # Client-level evidence (F-5): STATUTORY_DATE / S16_EXCEPTION may be bound
+    # to firm+client+job without an invoice (nil-return clients included).
     if purpose == "IMPORT_BOE":
         boe = str(data.get("boe_no") or "").strip()
         if not boe:
@@ -918,19 +974,10 @@ def _validate_purpose_meta(c, job_id, ikey, purpose, data):
         # valid — s.29(2) permits cancellation from a specified (retrospective)
         # date. No chronological order/effective ordering is imposed here; the
         # engine applies the statutory tests to each date separately.
-        _job_row = c.execute("SELECT client_id FROM jobs WHERE id=?", (job_id,)).fetchone()
-        _client = c.execute("SELECT cancellation_order_date,cancellation_effective_date,revocation_order_date,"
-                            " cancellation_date,revocation_date FROM clients WHERE id=?",
-                            (_job_row["client_id"],)).fetchone() if _job_row else None
-        # Authoritative source is the per-FY statutory_dates record set (corrective
-        # §1); legacy client columns are fallback only when no record exists.
-        _smap = _statutory_date_map(c, _job_row["client_id"]) if _job_row else {}
-        for _key, _col, _kind in (("cancellation_order_date", "cancellation_order_date", "cancellation_order"),
-                                  ("cancellation_effective_date", "cancellation_effective_date", "cancellation_effective"),
-                                  ("revocation_order_date", "revocation_order_date", "revocation_order")):
-            _expected = _sd_value(_smap, _kind, 0) or ((_client[_col] or "") if _client else "")
-            if _expected and data.get(_key) and str(data.get(_key)).strip() != str(_expected).strip():
-                return f"{_key} does not match the client's recorded statutory date"
+        # F-6: metadata is validated against the PROPOSED dates it carries, not
+        # against the currently recorded date — corrections are legitimate and
+        # the statutory-date POST (which compares doc meta to the submitted
+        # date, audits prev->new, and reruns affected jobs) is the control point.
     return None
 
 
@@ -1157,14 +1204,14 @@ CREATE TABLE IF NOT EXISTS exceptions(id TEXT PRIMARY KEY, firm_id TEXT, job_id 
 CREATE TABLE IF NOT EXISTS communications(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, channel TEXT,
   to_addr TEXT, subject TEXT, body TEXT, status TEXT, event_id TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, firm_id TEXT, job_id TEXT,
-  actor TEXT, action TEXT, detail TEXT, prev_hash TEXT DEFAULT '', entry_hash TEXT DEFAULT '', created_at TEXT);
+  actor TEXT, action TEXT, detail TEXT, prev_hash TEXT DEFAULT '', entry_hash TEXT DEFAULT '', idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS recon_results(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, source TEXT, status TEXT,
   invoice_no TEXT, supplier_gstin TEXT, supplier_name TEXT, doc_type TEXT DEFAULT 'INV', taxable TEXT, tax TEXT, total TEXT, evidence TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS summaries(job_id TEXT PRIMARY KEY, firm_id TEXT, summary TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS recon_runs(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, seq INT, summary TEXT,
-  data_hash TEXT, created_by TEXT, created_at TEXT);
+  data_hash TEXT, created_by TEXT, idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, package_hash TEXT, data_hash TEXT,
-  summary_snapshot TEXT, approved_by TEXT, note TEXT, override_used INT DEFAULT 0, invalidated_at TEXT, created_at TEXT);
+  summary_snapshot TEXT, approved_by TEXT, note TEXT, override_used INT DEFAULT 0, invalidated_at TEXT, idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoint TEXT, request_hash TEXT, response_json TEXT,
   created_at TEXT, lease_expires_at TEXT DEFAULT '', heartbeat_at TEXT DEFAULT '', claim_token TEXT DEFAULT '', PRIMARY KEY(firm_id, idem_key, endpoint));
 """
@@ -1199,7 +1246,9 @@ MIGRATIONS = {
     "communications": [("event_id", "TEXT DEFAULT ''"), ("attempts", "INT DEFAULT 0"), ("last_error", "TEXT DEFAULT ''"),
                        ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'"),
                        ("claimed_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
-    "audit_log": [("prev_hash", "TEXT DEFAULT ''"), ("entry_hash", "TEXT DEFAULT ''"), ("chain_version", "INT DEFAULT 1")],
+    "audit_log": [("prev_hash", "TEXT DEFAULT ''"), ("entry_hash", "TEXT DEFAULT ''"), ("chain_version", "INT DEFAULT 1"), ("idem_key", "TEXT DEFAULT ''")],
+    "approvals": [("idem_key", "TEXT DEFAULT ''")],
+    "recon_runs": [("idem_key", "TEXT DEFAULT ''")],
     "audit_checkpoints": [("firm_id", "TEXT DEFAULT ''"), ("firm_count", "INT DEFAULT 0"),
                           ("export_status", "TEXT DEFAULT 'not_configured'"), ("export_error", "TEXT DEFAULT ''"),
                           ("exported_at", "TEXT DEFAULT ''")],
@@ -1222,8 +1271,38 @@ MIGRATIONS = {
 }
 
 
+class FencingLost(Exception):
+    """This worker's idempotency lease was reclaimed by another worker;
+    its pending transaction was rolled back instead of committing (F-2)."""
+
+
+class _FencedConnection(sqlite3.Connection):
+    """Connection whose commit() is fenced by an idempotency claim token:
+    before committing, it proves the claim still belongs to this worker
+    (UPDATE ... WHERE claim_token match); zero rows -> rollback + FencingLost,
+    so a stale worker can never commit side effects after reclaim."""
+
+    _fence = None
+
+    def commit(self):
+        _f = getattr(self, "_fence", None)
+        if _f:
+            _firm, _key, _endpoint, _token = _f
+            _cur = self.execute(
+                "UPDATE idempotency_keys SET heartbeat_at=heartbeat_at"
+                " WHERE firm_id=? AND idem_key=? AND endpoint=? AND claim_token=?",
+                (_firm, _key, _endpoint, _token))
+            if _cur.rowcount == 0:
+                try:
+                    super().rollback()
+                except Exception:
+                    pass
+                raise FencingLost(f"claim {_key} on {_endpoint} no longer owned by this worker")
+        return super().commit()
+
+
 def conn():
-    c = sqlite3.connect(DB_PATH, timeout=10)
+    c = sqlite3.connect(DB_PATH, timeout=10, factory=_FencedConnection)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA journal_mode=WAL")
     c.execute("PRAGMA busy_timeout=5000")
@@ -1248,16 +1327,18 @@ def _chain_hash_v2(prev, firm_id, job_id, actor, action, detail, created):
                                   ensure_ascii=False, separators=(",", ":")))
 
 
-def audit(c, firm_id, job_id, actor, action, detail=""):
+def audit(c, firm_id, job_id, actor, action, detail="", idem_key=None):
     """Append-only hash chain. New entries are chain_version=2 (canonical JSON
     serialization, unambiguous field boundaries); historical v1 pipe-format rows
-    remain verifiable and are never rewritten (R10 §15)."""
+    remain verifiable and are never rewritten (R10 §15). The idem_key receipt
+    stamp (F-11) is outside the hash preimage, so history stays verifiable."""
     prev = c.execute("SELECT entry_hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
     prev_hash = prev["entry_hash"] if prev and prev["entry_hash"] else ""
     created = utcnow().strftime("%Y-%m-%d %H:%M:%S")
     entry_hash = _chain_hash_v2(prev_hash, firm_id, job_id, actor, action, detail, created)
-    c.execute("INSERT INTO audit_log(firm_id,job_id,actor,action,detail,prev_hash,entry_hash,created_at,chain_version)"
-              " VALUES(?,?,?,?,?,?,?,?,2)", (firm_id, job_id, actor, action, detail, prev_hash, entry_hash, created))
+    _ik = _IDEM_CTX.get("") if idem_key is None else idem_key
+    c.execute("INSERT INTO audit_log(firm_id,job_id,actor,action,detail,prev_hash,entry_hash,created_at,chain_version,idem_key)"
+              " VALUES(?,?,?,?,?,?,?,?,2,?)", (firm_id, job_id, actor, action, detail, prev_hash, entry_hash, created, _ik))
 
 
 def verify_chain(c):
@@ -1295,8 +1376,34 @@ def validate_period(period):
     return None
 
 
-def production_gate_errors(production, demo_mode, has_tls, attested, has_demo_users):
-    """Fail-closed production startup gate (R3 s.1/2). Returns list of errors."""
+def _checkpoint_dir_probe():
+    """Validate GST_CHECKPOINT_DIR for production: set, absolute, outside the
+    DB directory, and probe-writable. Returns (ok, error)."""
+    _d = os.environ.get("GST_CHECKPOINT_DIR", "")
+    if not _d:
+        return False, "GST_CHECKPOINT_DIR not configured (required in production)"
+    if not os.path.isabs(_d):
+        return False, "GST_CHECKPOINT_DIR must be an absolute path"
+    try:
+        _resolved = os.path.realpath(_d)
+        _db_dir = os.path.dirname(os.path.realpath(DB_PATH))
+        if _resolved == _db_dir or _resolved.startswith(_db_dir + os.sep):
+            return False, "GST_CHECKPOINT_DIR inside DB directory refused"
+        os.makedirs(_resolved, exist_ok=True)
+        _probe = os.path.join(_resolved, f".probe-{uuid.uuid4().hex}.tmp")
+        with open(_probe, "w") as _f:
+            _f.write("ok")
+            _f.flush()
+            os.fsync(_f.fileno())
+        os.unlink(_probe)
+        return True, ""
+    except Exception as ex:
+        return False, f"GST_CHECKPOINT_DIR not writable: {ex}"
+
+
+def production_gate_errors(production, demo_mode, has_tls, attested, has_demo_users,
+                           checkpoint_dir_ok=True, webhook_encryption_ok=True):
+    """Fail-closed production startup gate (R3 s.1/2 + corrective F-3/F-9)."""
     errs = []
     if not production:
         return errs
@@ -1310,6 +1417,10 @@ def production_gate_errors(production, demo_mode, has_tls, attested, has_demo_us
         errs.append("TLS certificate/key required in production (--tls-cert/--tls-key)")
     if not COOKIE_SECURE:
         errs.append("secure cookies disabled (GST_COOKIE_SECURE=0) not allowed in production")
+    if not checkpoint_dir_ok:
+        errs.append("external audit checkpoint directory required in production (GST_CHECKPOINT_DIR absolute, outside DB dir, writable)")
+    if not webhook_encryption_ok:
+        errs.append("webhook secret encryption key required in production (GST_WEBHOOK_SECRET_ENCRYPTION_KEY, 32-byte hex)")
     return errs
 
 
@@ -1851,8 +1962,9 @@ def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None, fili
     c.execute("DELETE FROM summaries WHERE job_id=?", (job_id,))
     c.execute("INSERT INTO summaries VALUES(?,?,?,datetime('now'))", (job_id, firm_id, json.dumps(summary)))
     seq = c.execute("SELECT COALESCE(MAX(seq),0)+1 s FROM recon_runs WHERE job_id=?", (job_id,)).fetchone()["s"]
-    c.execute("INSERT INTO recon_runs VALUES(?,?,?,?,?,?,?,datetime('now'))",
-              (str(uuid.uuid4()), firm_id, job_id, seq, json.dumps(summary), data_hash, actor))
+    c.execute("INSERT INTO recon_runs(id,firm_id,job_id,seq,summary,data_hash,created_by,idem_key,created_at)"
+              " VALUES(?,?,?,?,?,?,?,?,datetime('now'))",
+              (str(uuid.uuid4()), firm_id, job_id, seq, json.dumps(summary), data_hash, actor, _IDEM_CTX.get("")))
     open_blocking = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status IN {OPEN_EXC} AND blocks_filing=1",
                               (job_id,)).fetchone()["n"]
     cur = job["status"]
@@ -2012,10 +2124,12 @@ ANNUAL_RETURN_DUE_DATES = {
 
 
 def annual_return_due_date(fy_start, due_override=None):
+    """Effective due date = MAX(notified table date, stored override) (F-4):
+    a recorded override may EXTEND retention (later notified dates) but can
+    never shorten it below the statutory table date."""
+    table = ANNUAL_RETURN_DUE_DATES.get(int(fy_start), date(int(fy_start) + 1, 12, 31))
     ov = _parse_date_or_none(due_override)
-    if ov:
-        return ov
-    return ANNUAL_RETURN_DUE_DATES.get(int(fy_start), date(int(fy_start) + 1, 12, 31))
+    return max(table, ov) if ov else table
 
 
 def _add_months(d, months):
@@ -2114,7 +2228,10 @@ def _delete_job_data(c, firm_id, job_id):
     """Cascade-delete a job's data INCLUDING evidence files and AI records (R4 s.8).
     R10: statutory retention guard - raises RetentionError while protected."""
     _job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
-    if _job and not _job_deletable(c, _job):
+    if not _job:
+        # Fail closed (F-10): a missing job is never silently treated as deletable.
+        raise RetentionError(f"job {job_id} not found for firm; deletion refused (no orphan bypass)")
+    if not _job_deletable(c, _job):
         raise RetentionError(f"job {job_id} is within its statutory retention window (deadline {_job_retention_deadline(c, _job)})")
     for doc in c.execute("SELECT storage_path FROM evidence_documents WHERE job_id=?", (job_id,)):
         try:
@@ -3043,18 +3160,28 @@ class Handler(BaseHTTPRequestHandler):
                 _act = str(data.get("action") or "").lower()
                 if _act == "rotate":
                     _new_secret = secrets.token_urlsafe(32)
+                    _stored = _encrypt_webhook_secret(_new_secret)
+                    if _stored is None and _is_production_mode():
+                        return self.send_json({"error": "webhook secret encryption key (GST_WEBHOOK_SECRET_ENCRYPTION_KEY) required in production",
+                                                "code": "WEBHOOK_ENCRYPTION_UNAVAILABLE"}, 503)
                     c.execute("INSERT INTO firm_webhook_secrets(firm_id,secret_text,created_at,revoked_at) VALUES(?,?,datetime('now'),'') "
                               "ON CONFLICT(firm_id) DO UPDATE SET secret_text=excluded.secret_text, created_at=excluded.created_at, revoked_at=''",
-                              (firm, _new_secret))
+                              (firm, _stored if _stored is not None else _new_secret))
                     audit(c, firm, None, actor, "firm_webhook_secret_rotated", "per-firm secret replaced (value not audited)")
                     c.commit()
                     return self.send_json({"rotated": True, "webhook_secret": _new_secret,
                                            "note": "store this once in the provider; global GST_WEBHOOK_SECRET no longer applies to this firm"})
                 if _act == "revoke":
-                    c.execute("UPDATE firm_webhook_secrets SET revoked_at=datetime('now') WHERE firm_id=?", (firm,))
-                    audit(c, firm, None, actor, "firm_webhook_secret_revoked", "per-firm secret revoked")
+                    # Tombstone even for legacy firms with no row yet (F-7): insert a
+                    # revoked placeholder so the resolver can never fall back to global.
+                    _existed = c.execute("SELECT 1 FROM firm_webhook_secrets WHERE firm_id=?", (firm,)).fetchone()
+                    c.execute("INSERT INTO firm_webhook_secrets(firm_id,secret_text,created_at,revoked_at) VALUES(?, '',datetime('now'),datetime('now'))"
+                              " ON CONFLICT(firm_id) DO UPDATE SET secret_text='', revoked_at=datetime('now')",
+                              (firm,))
+                    audit(c, firm, None, actor, "firm_webhook_secret_revoked",
+                          f"per-firm secret revoked tombstone_created={not _existed}")
                     c.commit()
-                    return self.send_json({"revoked": True})
+                    return self.send_json({"revoked": True, "tombstone_created": not bool(_existed)})
                 return self.send_json({"error": "action must be rotate|revoke"}, 422)
 
             if parts == ["api", "admin", "audit-checkpoint"]:
@@ -3157,6 +3284,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "fy_start (financial-year start year, e.g. 2023 for FY2023-24) required for this kind", "code": "FY_REQUIRED"}, 422)
                     if not (2000 <= fy_start <= 2100):
                         return self.send_json({"error": "fy_start out of range"}, 422)
+                    if kind == "annual_return_due" and _parsed < annual_return_due_date(fy_start):
+                        return self.send_json({"error": "annual_return_due earlier than the statutory table date would shorten Section 36 retention",
+                                                "code": "DUE_DATE_BEFORE_STATUTORY_MINIMUM"}, 422)
                 else:
                     fy_start = 0
                 reason = str(data.get("reason") or "").strip()
@@ -3359,8 +3489,13 @@ class Handler(BaseHTTPRequestHandler):
                         _idem_complete(c, firm, idem_key, endpoint, req_hash, json.dumps(_idem_row))
                         return self.send_json(_idem_row)
                     self._idem_spec = (firm, idem_key, endpoint, req_hash, _idem_row)
+                    self._idem_ctx_token = _IDEM_CTX.set(idem_key)
                     self._idem_hb_stop, self._idem_hb_state = _idem_start_heartbeat(
                         firm, idem_key, endpoint, claim_token=_idem_row)
+                    try:
+                        c._fence = (firm, idem_key, endpoint, _idem_row)
+                    except Exception:
+                        pass
 
                 # D-19 terminal-state guard: no endpoint may mutate a closed job,
                 # and a filed job may only be closed. (Reads/package unaffected.)
@@ -3579,12 +3714,14 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": "content_base64 invalid"}, 422)
                         if len(raw) > ATTACHMENT_MAX_BYTES:
                             return self.send_json({"error": "evidence exceeds 5MB"}, 413)
-                        if not raw or not data.get("invoice_no"):
-                            return self.send_json({"error": "evidence bytes and invoice_no required"}, 422)
-                        ikey = gst_engine.match_key({"supplier_gstin": data.get("supplier_gstin", ""),
-                                                    "invoice_no": data.get("invoice_no", ""),
-                                                    "doc_type": data.get("doc_type", "INV")})
                         purpose = (data.get("purpose") or "").strip()
+                        _client_level = purpose in ("STATUTORY_DATE", "S16_EXCEPTION") and not data.get("invoice_no")
+                        if not raw or (not data.get("invoice_no") and not _client_level):
+                            return self.send_json({"error": "evidence bytes and invoice_no required"}, 422)
+                        ikey = None if _client_level else gst_engine.match_key(
+                            {"supplier_gstin": data.get("supplier_gstin", ""),
+                             "invoice_no": data.get("invoice_no", ""),
+                             "doc_type": data.get("doc_type", "INV")})
                         _meta = None
                         if purpose and purpose not in PURPOSE_SPECIFIC:
                             return self.send_json({"error": f"unsupported evidence purpose: {purpose}", "code": "UNSUPPORTED_PURPOSE"}, 422)
@@ -3604,7 +3741,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
                                                   "filing_date", "acknowledgement", "fy_start", "date_value") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
-                                              ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta, idem_key=idem_key or "")
+                                              ctype, raw, actor, invoice_key=("|".join(ikey) if ikey else ""), purpose=purpose, meta=_meta, idem_key=idem_key or "")
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
                         c.commit()
                         return self.send_json({"evidence_id": doc["id"], "sha256": doc["sha256"], "version": doc["version"]}, 201)
@@ -3903,9 +4040,11 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("UPDATE jobs SET data_hash=? WHERE id=?", (data_hash_now, jid))
                     fresh["data_hash"] = data_hash_now
                     pk_hash = compute_package_hash(c, firm, fresh)
-                    c.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?,NULL,datetime('now'))",
+                    c.execute("INSERT INTO approvals(id,firm_id,job_id,package_hash,data_hash,summary_snapshot,approved_by,note,override_used,invalidated_at,idem_key,created_at)"
+                              " VALUES(?,?,?,?,?,?,?,?,?,NULL,?,datetime('now'))",
                               (str(uuid.uuid4()), firm, jid, pk_hash, data_hash_now,
-                               json.dumps(snap_summary), actor, data.get("note", ""), 1 if data.get("override") else 0))
+                               json.dumps(snap_summary), actor, data.get("note", ""), 1 if data.get("override") else 0,
+                               _IDEM_CTX.get("")))
                     apply_transition(c, firm, jid, "approved", actor, "approve")
                     c.execute("UPDATE jobs SET approved_by=?, approved_at=datetime('now'),"
                               " human_interventions=human_interventions+1 WHERE id=?", (actor, jid))
@@ -4026,11 +4165,27 @@ class Handler(BaseHTTPRequestHandler):
                     c.commit()
                     return self.send_json({"closed": True, "status": "closed"})
             return self.send_json({"error": "not found"}, 404)
+        except FencingLost:
+            # Fenced worker (F-2): side effects were rolled back at commit; the
+            # newer claim owner is the only one that may commit. 409 for retry.
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            return self.send_json({"error": "idempotency lease lost to a newer claim; no side effects committed, safe to retry",
+                                    "code": "IDEMPOTENCY_FENCED_OUT"}, 409)
         finally:
             _hb = getattr(self, "_idem_hb_stop", None)
             if _hb is not None:
                 _hb.set()
                 self._idem_hb_stop = None
+            _ctx_tok = getattr(self, "_idem_ctx_token", None)
+            if _ctx_tok is not None:
+                try:
+                    _IDEM_CTX.reset(_ctx_tok)
+                except Exception:
+                    pass
+                self._idem_ctx_token = None
             if getattr(self, "_idem_spec", None) and getattr(self, "_captured", None) and not getattr(self, "_idem_replay", False):
                 # The placeholder claim already prevents any re-execution; record the
                 # completed response into it (retried on transient locks). Ultimate
@@ -4071,7 +4226,14 @@ class Handler(BaseHTTPRequestHandler):
                               "WHERE uu.email=? AND pr.created_at>=?", (email, _win_start)).fetchone()["n"]
             _ipn = c.execute("SELECT COUNT(*) n FROM password_resets WHERE ip=? AND created_at>=?", (ip, _win_start)).fetchone()["n"] if ip else 0
             if _acct >= 3 or _ipn >= 10:
-                audit(c, u["firm_id"], None, email, "password_reset_throttled", f"account={_acct} ip={_ipn}")
+                # One throttle audit row per account per rolling window (F-8):
+                # repeated suppressed requests are counted in the detail, not
+                # written as one audit row each (log-flood amplification).
+                _prior = c.execute("SELECT COUNT(*) n FROM audit_log WHERE action='password_reset_throttled' AND actor=? AND created_at>=?",
+                                   (email, _win_start)).fetchone()["n"]
+                if _prior == 0:
+                    audit(c, u["firm_id"], None, email, "password_reset_throttled",
+                          f"account={_acct} ip={_ipn} suppressed_in_window>={_acct + _ipn}")
                 c.commit()
             else:
                 # R10 corrective §5: decide deliverability BEFORE creating any token.
@@ -4154,7 +4316,7 @@ class Handler(BaseHTTPRequestHandler):
         if firm_id:
             row = c.execute("SELECT secret_text, revoked_at FROM firm_webhook_secrets WHERE firm_id=?", (firm_id,)).fetchone()
             if row:
-                return "" if row["revoked_at"] else row["secret_text"]
+                return "" if row["revoked_at"] else _decrypt_webhook_secret(row["secret_text"])
         if _is_production_mode():
             return ""
         return WEBHOOK_SECRET
@@ -4559,10 +4721,14 @@ def _export_checkpoint_row(c, cp):
         os.makedirs(_resolved, exist_ok=True)
         _created = cp["created_at"] or ""
         _cp_file = os.path.join(_resolved, f"checkpoint-{_created.replace(':', '').replace(' ', 'T')}-{cp['id']}.json")
-        with open(_cp_file, "w") as _f:
+        _tmp_file = _cp_file + f".tmp-{uuid.uuid4().hex}"
+        with open(_tmp_file, "w") as _f:
             json.dump({"upto_id": cp["upto_audit_id"], "head_hash": cp["head_hash"],
                        "count": cp["entry_count"], "checkpoint_hash": cp["checkpoint_hash"],
                        "created_at": _created}, _f, indent=2)
+            _f.flush()
+            os.fsync(_f.fileno())
+        os.replace(_tmp_file, _cp_file)  # atomic publish: readers never see partial files
         return "exported", ""
     except Exception as ex:
         return "failed", str(ex)[:200]
@@ -4587,7 +4753,7 @@ def retry_checkpoint_exports(c, limit=5):
     scheduler tick independent of the 24h new-checkpoint throttle, so an
     internal checkpoint can never suppress retry of its external export."""
     rows = [dict(r) for r in c.execute(
-        "SELECT * FROM audit_checkpoints WHERE export_status IN ('pending','failed') ORDER BY created_at LIMIT ?", (limit,))]
+        "SELECT * FROM audit_checkpoints WHERE export_status IN ('pending','failed','not_configured') ORDER BY created_at LIMIT ?", (limit,))]
     done = 0
     for _cp in rows:
         _apply_checkpoint_export(c, _cp)
@@ -4670,7 +4836,9 @@ def main():
     has_demo_users = c.execute("SELECT COUNT(*) n FROM users WHERE email IN (%s)" % ",".join("?" * len(DEMO_PASSWORDS)),
                                tuple(DEMO_PASSWORDS)).fetchone()["n"] > 0
     errs = production_gate_errors(production, demo_mode, bool(args.tls_cert and args.tls_key),
-                                  os.environ.get("GST_ENCRYPTION_ATTESTED") == "1", has_demo_users)
+                                  os.environ.get("GST_ENCRYPTION_ATTESTED") == "1", has_demo_users,
+                                  checkpoint_dir_ok=_checkpoint_dir_probe()[0] if production else True,
+                                  webhook_encryption_ok=bool(_webhook_encryption_key()) if production else True)
     if errs:
         print("PRODUCTION STARTUP REFUSED:")
         for e in errs:
