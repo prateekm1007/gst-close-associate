@@ -1212,6 +1212,7 @@ CREATE TABLE IF NOT EXISTS recon_runs(id TEXT PRIMARY KEY, firm_id TEXT, job_id 
   data_hash TEXT, created_by TEXT, idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, package_hash TEXT, data_hash TEXT,
   summary_snapshot TEXT, approved_by TEXT, note TEXT, override_used INT DEFAULT 0, invalidated_at TEXT, idem_key TEXT DEFAULT '', created_at TEXT);
+CREATE TABLE IF NOT EXISTS deletion_intents(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, evidence_id TEXT, phase TEXT, error TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoint TEXT, request_hash TEXT, response_json TEXT,
   created_at TEXT, lease_expires_at TEXT DEFAULT '', heartbeat_at TEXT DEFAULT '', claim_token TEXT DEFAULT '', PRIMARY KEY(firm_id, idem_key, endpoint));
 """
@@ -2224,20 +2225,101 @@ def _job_deletable(c, job):
     return _today_ist() > _job_retention_deadline(c, job)
 
 
-def _delete_job_data(c, firm_id, job_id):
-    """Cascade-delete a job's data INCLUDING evidence files and AI records (R4 s.8).
-    R10: statutory retention guard - raises RetentionError while protected."""
-    _job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
-    if not _job:
-        # Fail closed (F-10): a missing job is never silently treated as deletable.
-        raise RetentionError(f"job {job_id} not found for firm; deletion refused (no orphan bypass)")
-    if not _job_deletable(c, _job):
-        raise RetentionError(f"job {job_id} is within its statutory retention window (deadline {_job_retention_deadline(c, _job)})")
-    for doc in c.execute("SELECT storage_path FROM evidence_documents WHERE job_id=?", (job_id,)):
+def _purge_one_evidence(c, doc, actor, intent_id=None):
+    """Durable-intent evidence purge (P0): (1) commit a deletion intent BEFORE
+    touching the file; (2) under BEGIN IMMEDIATE re-read the job + statutory
+    dates and recheck deletability, unlink the file, delete the row and mark
+    the intent done — atomically. Filesystem failure leaves the row intact
+    with intent phase='failed' for automatic retry; a statutory extension
+    committed in between cancels the intent and preserves bytes+row.
+    Returns True iff the evidence row+file were purged."""
+    _intent_id = intent_id or str(uuid.uuid4())
+    if not intent_id:
+        c.execute("INSERT INTO deletion_intents(id,firm_id,job_id,evidence_id,phase,error,created_at,updated_at)"
+                  " VALUES(?,?,?,?, 'pending_file','',datetime('now'),datetime('now'))",
+                  (_intent_id, doc["firm_id"], doc["job_id"], doc["id"]))
+        c.commit()  # intent is durable before any filesystem effect
+    _own_txn = not c.in_transaction
+    if _own_txn:
+        c.execute("BEGIN IMMEDIATE")
+    try:
+        _job_now = c.execute("SELECT * FROM jobs WHERE id=?", (doc["job_id"],)).fetchone()
+        if _job_now:
+            try:
+                _still = _job_deletable(c, _job_now)
+            except Exception:
+                _still = False  # fail closed on unreadable statutory data
+            if not _still:
+                c.execute("UPDATE deletion_intents SET phase='cancelled', error='retention extended after intent',"
+                          " updated_at=datetime('now') WHERE id=?", (_intent_id,))
+                c.commit()
+                return False
         try:
             os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
+        except FileNotFoundError:
+            pass  # crash after unlink in a previous attempt: row delete is the remaining step
+        except OSError as _ex:
+            c.execute("UPDATE deletion_intents SET phase='failed', error=?, updated_at=datetime('now') WHERE id=?",
+                      (str(_ex)[:200], _intent_id))
+            c.commit()
+            return False  # evidence ROW intact; intent retries next sweep
+        c.execute("DELETE FROM evidence_documents WHERE id=?", (doc["id"],))
+        c.execute("UPDATE deletion_intents SET phase='done', error='', updated_at=datetime('now') WHERE id=?", (_intent_id,))
+        audit(c, doc["firm_id"], doc["job_id"], actor, "evidence_retention_expired_deleted", f"doc={doc['id']} intent={_intent_id}")
+        c.commit()
+        return True
+    except Exception:
+        try:
+            c.rollback()
         except Exception:
             pass
+        try:
+            c.execute("UPDATE deletion_intents SET phase='failed', error='purge error', updated_at=datetime('now') WHERE id=?", (_intent_id,))
+            c.commit()
+        except Exception:
+            pass
+        return False
+
+
+def _recover_deletion_intents(c, actor="system:retention"):
+    """Retry incomplete evidence deletions (crash/fs-failure recovery, P0):
+    pending_file/failed intents whose evidence row still exists are re-driven
+    through the same recheck-and-delete path; resolved intents are closed."""
+    _recovered = 0
+    for _intent in [dict(r) for r in c.execute(
+            "SELECT * FROM deletion_intents WHERE phase IN ('pending_file','failed') ORDER BY created_at")]:
+        _doc = c.execute("SELECT * FROM evidence_documents WHERE id=?", (_intent["evidence_id"],)).fetchone()
+        if not _doc:
+            c.execute("UPDATE deletion_intents SET phase='done', updated_at=datetime('now') WHERE id=?", (_intent["id"],))
+            c.commit()
+            _recovered += 1
+            continue
+        if _purge_one_evidence(c, dict(_doc), actor, intent_id=_intent["id"]):
+            _recovered += 1
+    return _recovered
+
+
+def _delete_job_data(c, firm_id, job_id):
+    """Cascade-delete a job's data INCLUDING evidence files and AI records (R4 s.8).
+    Retention guard runs under BEGIN IMMEDIATE (P0 serialization with statutory
+    date writes); evidence files purge via durable intents before rows go."""
+    _own_txn = not c.in_transaction
+    if _own_txn:
+        c.execute("BEGIN IMMEDIATE")
+    _job = c.execute("SELECT * FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id)).fetchone()
+    if not _job:
+        if _own_txn:
+            c.rollback()
+        raise RetentionError(f"job {job_id} not found for firm; deletion refused (no orphan bypass)")
+    if not _job_deletable(c, _job):
+        _deadline = _job_retention_deadline(c, _job)
+        if _own_txn:
+            c.rollback()
+        raise RetentionError(f"job {job_id} is within its statutory retention window (deadline {_deadline})")
+    _docs = [dict(r) for r in c.execute("SELECT * FROM evidence_documents WHERE job_id=?", (job_id,))]
+    for _doc in _docs:
+        if not _purge_one_evidence(c, _doc, "system:retention"):
+            raise RetentionError(f"evidence purge incomplete for job {job_id} (doc {_doc['id']}); deletion aborted, retry scheduled via intents")
     for doc in c.execute("SELECT storage_path FROM documents WHERE job_id=? AND storage_path!=''", (job_id,)):
         try:
             os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
@@ -2247,14 +2329,17 @@ def _delete_job_data(c, firm_id, job_id):
               "communications", "recon_results", "summaries", "recon_runs", "approvals"):
         c.execute(f"DELETE FROM {t} WHERE job_id=?", (job_id,))
     c.execute("DELETE FROM jobs WHERE id=? AND firm_id=?", (job_id, firm_id))
+    if _own_txn:
+        c.commit()
 
 
 def retention_sweep(c, actor="system:retention"):
-    """Scheduled retention (R10 §1): the Section 36 statutory resolver controls
-    everything - evidence expiry alone never deletes a doc whose parent job is
-    still protected, and closed jobs purge only past their statutory deadline
-    (72 months from annual-return due date, extended by proceedings/legal hold
-    and every document retention_until). Idempotent and audited."""
+    """Scheduled retention (R10 §1 + P0 race-safety): recover incomplete
+    deletions first, then purge only past statutory deadlines. The deletable
+    cache is a hint only — every evidence deletion rechecks under
+    BEGIN IMMEDIATE inside _purge_one_evidence, serialized against
+    statutory-date writes. Idempotent and audited."""
+    _recover_deletion_intents(c, actor)
     ev_deleted = purged = skipped = 0
     deletable_jobs = {}
     for job in c.execute("SELECT * FROM jobs WHERE status='closed'"):
@@ -2262,24 +2347,11 @@ def retention_sweep(c, actor="system:retention"):
             deletable_jobs[job["id"]] = _job_deletable(c, job)
         except Exception:
             deletable_jobs[job["id"]] = False
-    for doc in c.execute("SELECT * FROM evidence_documents WHERE retention_until!=''"):
+    for doc in [dict(r) for r in c.execute("SELECT * FROM evidence_documents WHERE retention_until!=''")]:
         if not deletable_jobs.get(doc["job_id"], False):
             continue  # parent job still statutorily protected - doc (and file) survive
-        # Recheck at deletion time (Codex 4902172232): a statutory extension
-        # committed after the cache was built must protect the evidence bytes.
-        _job_now = c.execute("SELECT * FROM jobs WHERE id=?", (doc["job_id"],)).fetchone()
-        try:
-            if not _job_now or not _job_deletable(c, _job_now):
-                continue
-        except Exception:
-            continue  # fail closed: unreadable statutory data protects the doc
-        try:
-            os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
-        except Exception:
-            pass
-        c.execute("DELETE FROM evidence_documents WHERE id=?", (doc["id"],))
-        audit(c, doc["firm_id"], doc["job_id"], actor, "evidence_retention_expired_deleted", f"doc={doc['id']}")
-        ev_deleted += 1
+        if _purge_one_evidence(c, doc, actor):
+            ev_deleted += 1
     for job in c.execute("SELECT * FROM jobs WHERE status='closed'"):
         if not deletable_jobs.get(job["id"], False):
             skipped += 1
@@ -3343,6 +3415,10 @@ class Handler(BaseHTTPRequestHandler):
                     audit(c, firm, None, actor, "statutory_date_rejected_no_stepup", f"client={parts[2]} kind={kind} fy={fy_start}")
                     c.commit()
                     return self.send_json({"error": "fresh step-up (password + TOTP/recovery) required for statutory-date changes", "code": "STEPUP_REQUIRED"}, 403)
+                # Serialize against retention deletions (P0): BEGIN IMMEDIATE before
+                # reading the previous value; held through upsert+reruns until commit.
+                if not c.in_transaction:
+                    c.execute("BEGIN IMMEDIATE")
                 _prev = c.execute("SELECT date_value FROM statutory_dates WHERE client_id=? AND fy_start=? AND kind=?",
                                   (parts[2], fy_start, kind)).fetchone()
                 _prev_v = _prev["date_value"] if _prev else ""
