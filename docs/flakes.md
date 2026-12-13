@@ -29,6 +29,14 @@ root-caused here before the head is called done.
   incl. 2/2 after the retry revert); corrective8 module green; final-head CI
   at `904f377` green on BOTH events (push `49132340577`, PR `49132346477`,
   all matrix cells) — the exact configuration that failed before.
+- **Auditor addition (2026-12-13):** the CI log alone does not prove the
+  production root cause (the old test joined threads with a 60s timeout and
+  never asserted termination or recorded outcomes). Local reproduction
+  (1/3 isolated failures pre-fix) plus code inspection (deferred-snapshot
+  cap reads in `_reset_request`) establishes the TOCTOU. The test now records
+  all 20 outcomes and asserts every thread terminated and every outcome was
+  HTTP 200 before querying audit rows; assertions were strengthened, not
+  weakened, and no retry window was widened.
 
 ## FLK-2026-12-13-02 — Windows TCP RST in raw-socket body-limit test
 

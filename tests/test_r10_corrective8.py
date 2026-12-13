@@ -392,14 +392,25 @@ class TestCorrective8API(unittest.TestCase):
 
     def test_i_parallel_throttle_audit_capped(self):
         email = "ca2@sharmaca.in"
+        outcomes = []
         def hit():
             # N-1: single attempt per thread (no widened retry windows); the
             # server-side cap serialization fix in 585a6fe is the root-cause fix.
-            cl = Client(self.port)
-            cl.call("POST", "/api/auth/reset-request", {"email": email}, csrf=False)
+            # Every outcome is recorded and asserted below (auditor finding:
+            # the old test never proved the 20 threads actually completed).
+            try:
+                cl = Client(self.port)
+                code, _data = cl.call("POST", "/api/auth/reset-request", {"email": email}, csrf=False)
+                outcomes.append(("http", code))
+            except Exception as ex:
+                outcomes.append(("transport", repr(ex)))
         threads = [threading.Thread(target=hit) for _ in range(20)]
         for t in threads: t.start()
         for t in threads: t.join(60)
+        self.assertTrue(all(not t.is_alive() for t in threads),
+                        "parallel reset-request threads did not all terminate")
+        self.assertEqual(len(outcomes), 20, outcomes)
+        self.assertTrue(all(kind == "http" and code == 200 for kind, code in outcomes), outcomes)
         c = server.conn()
         n = c.execute("SELECT COUNT(*) n FROM audit_log WHERE action='password_reset_throttled' AND actor=?", (email,)).fetchone()["n"]
         c.close()
