@@ -66,6 +66,25 @@ def _encrypt_webhook_secret(secret):
         return None
 
 
+def _migrate_webhook_secrets(c):
+    """Encrypt legacy plaintext per-firm secrets at startup (P1 §3). Active
+    plaintext rows are rewritten AES-256-GCM; revoked tombstones are preserved
+    untouched. Returns migrated count; audits per firm without values."""
+    _migrated = 0
+    for _row in [dict(r) for r in c.execute(
+            "SELECT * FROM firm_webhook_secrets WHERE revoked_at='' AND secret_text!='' AND secret_text NOT LIKE 'enc1:%'")]:
+        _enc = _encrypt_webhook_secret(_row["secret_text"])
+        if _enc is None:
+            continue
+        c.execute("UPDATE firm_webhook_secrets SET secret_text=? WHERE firm_id=?", (_enc, _row["firm_id"]))
+        audit(c, _row["firm_id"], None, "system:migration", "webhook_secret_migrated",
+              f"firm={_row['firm_id']} plaintext->aes-gcm (values not audited)")
+        _migrated += 1
+    if _migrated:
+        c.commit()
+    return _migrated
+
+
 def _decrypt_webhook_secret(stored):
     """Resolve stored form: enc1: decrypts (fail-closed '' on error); legacy
     plaintext passes through only as a migration tolerance (rotations rewrite)."""
@@ -1202,7 +1221,7 @@ CREATE TABLE IF NOT EXISTS exceptions(id TEXT PRIMARY KEY, firm_id TEXT, job_id 
   explanation TEXT, recommended_action TEXT, owner TEXT, blocks_filing INT, evidence TEXT, amount TEXT,
   evidence_ref TEXT DEFAULT '', status TEXT DEFAULT 'open', resolution_note TEXT, resolved_by TEXT, resolved_at TEXT, created_at TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS communications(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, channel TEXT,
-  to_addr TEXT, subject TEXT, body TEXT, status TEXT, event_id TEXT DEFAULT '', created_at TEXT);
+  to_addr TEXT, subject TEXT, body TEXT, status TEXT, event_id TEXT DEFAULT '', msg_type TEXT DEFAULT 'message', created_at TEXT);
 CREATE TABLE IF NOT EXISTS audit_log(id INTEGER PRIMARY KEY AUTOINCREMENT, firm_id TEXT, job_id TEXT,
   actor TEXT, action TEXT, detail TEXT, prev_hash TEXT DEFAULT '', entry_hash TEXT DEFAULT '', idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS recon_results(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, source TEXT, status TEXT,
@@ -1244,7 +1263,7 @@ MIGRATIONS = {
     "exceptions": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence_ref", "TEXT DEFAULT ''"), ("updated_at", "TEXT"),
                    ("evidence_id", "TEXT DEFAULT ''"), ("ai_explanation", "TEXT DEFAULT ''"), ("ai_needs_review", "INT DEFAULT 0"),
                    ("resolved_raw_invoice", "TEXT DEFAULT ''")],
-    "communications": [("event_id", "TEXT DEFAULT ''"), ("attempts", "INT DEFAULT 0"), ("last_error", "TEXT DEFAULT ''"),
+    "communications": [("msg_type", "TEXT DEFAULT 'message'"), ("event_id", "TEXT DEFAULT ''"), ("attempts", "INT DEFAULT 0"), ("last_error", "TEXT DEFAULT ''"),
                        ("provider_message_id", "TEXT DEFAULT ''"), ("direction", "TEXT DEFAULT 'out'"),
                        ("claimed_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
     "audit_log": [("prev_hash", "TEXT DEFAULT ''"), ("entry_hash", "TEXT DEFAULT ''"), ("chain_version", "INT DEFAULT 1"), ("idem_key", "TEXT DEFAULT ''")],
@@ -1320,6 +1339,13 @@ def migrate(c):
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
     # R3: NO automatic demo-password restoration. Users without a password hash
     # stay locked out until the bootstrap/reset process sets one explicitly.
+    # Server-controlled message typing (P1): pre-existing queued reset mails keep
+    # their decryption path via backfill from their pwreset: event markers.
+    try:
+        c.execute("UPDATE communications SET msg_type='password_reset' WHERE event_id LIKE 'pwreset:%'"
+                  " AND status IN ('queued','failed','processing') AND (msg_type IS NULL OR msg_type='message')")
+    except Exception:
+        pass
     c.commit()
 
 
@@ -2657,10 +2683,10 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
             c.commit()
             continue
         _send_body = m["body"]
-        # Decryption is gated to genuine password-reset outbox entries (event_id
-        # pwreset:<hash16>) — arbitrary caller text containing ENC1: is delivered
-        # verbatim, never routed through token lookup (Codex 4902172238).
-        if str(m.get("event_id") or "").startswith("pwreset:") and "ENC1:" in (m["body"] or ""):
+        # Decryption is gated to the server-controlled msg_type (P1): only rows
+        # created by the password-reset issuance path (msg_type='password_reset')
+        # ever reach token lookup — caller-controlled event ids/keys cannot spoof it.
+        if str(m.get("msg_type") or "") == "password_reset" and "ENC1:" in (m["body"] or ""):
             # Decrypt ONLY in memory, immediately before provider delivery;
             # the stored outbox body remains ciphertext. Undecryptable or
             # expired/consumed tokens fail closed: nothing is sent.
@@ -3228,8 +3254,8 @@ class Handler(BaseHTTPRequestHandler):
                 # an exposed code must not survive re-enrolment as a valid factor.
                 c.execute("UPDATE mfa_recovery_codes SET used_at=datetime('now') WHERE user_id=? AND used_at=''", (target["id"],))
                 c.execute("DELETE FROM sessions WHERE user_id=?", (target["id"],))
-                c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,created_at)"
-                          " VALUES(?,?,?,?,?,?,?,?,?,'out',0,datetime('now'))",
+                c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,msg_type,created_at)"
+                          " VALUES(?,?,?,?,?,?,?,?,?,'out',0,'mfa_notice',datetime('now'))",
                           (str(uuid.uuid4()), firm, "", "email", target["email"],
                            "Your MFA was reset by your firm administrator",
                            "An administrator reset MFA for your account. Sign in and re-enrol MFA before normal use.", "queued", f"mfa-reset:{target['id']}:{uuid.uuid4().hex[:8]}"))
@@ -4358,8 +4384,8 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("INSERT INTO password_resets(token_hash,user_id,expires_at,used_at,ip,created_at) VALUES(?,?,?,?,?,datetime('now'))",
                               (sha256_hex(token), u["id"], expires, "", ip))
                     _body = _enc_body or ("A password reset was requested for this account. Use the secure reset link issued through your firm's configured channel within {} minutes. (Raw tokens are never stored in the outbox.)".format(RESET_TOKEN_TTL_MINUTES))
-                    c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,created_at)"
-                              " VALUES(?,?,?,?,?,?,?,?,?,'out',0,datetime('now'))",
+                    c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,msg_type,created_at)"
+                              " VALUES(?,?,?,?,?,?,?,?,?,'out',0,'password_reset',datetime('now'))",
                               (str(uuid.uuid4()), u["firm_id"], "", "email", email, "GST Close Associate password reset",
                                _body, "queued", f"pwreset:{sha256_hex(token)[:16]}"))
                     audit(c, u["firm_id"], None, email, "password_reset_requested", "queued email outbox (token hash only at rest)")
@@ -4926,10 +4952,15 @@ def main():
     migrate(c)
     has_demo_users = c.execute("SELECT COUNT(*) n FROM users WHERE email IN (%s)" % ",".join("?" * len(DEMO_PASSWORDS)),
                                tuple(DEMO_PASSWORDS)).fetchone()["n"] > 0
+    _migrate_webhook_secrets(c)  # encrypt any legacy plaintext credentials at startup (P1 §3)
+    _wh_ok = True
+    if production:
+        _wh_ok = bool(_webhook_encryption_key()) and c.execute(
+            "SELECT COUNT(*) n FROM firm_webhook_secrets WHERE revoked_at='' AND secret_text!='' AND secret_text NOT LIKE 'enc1:%'").fetchone()["n"] == 0
     errs = production_gate_errors(production, demo_mode, bool(args.tls_cert and args.tls_key),
                                   os.environ.get("GST_ENCRYPTION_ATTESTED") == "1", has_demo_users,
                                   checkpoint_dir_ok=_checkpoint_dir_probe()[0] if production else True,
-                                  webhook_encryption_ok=bool(_webhook_encryption_key()) if production else True)
+                                  webhook_encryption_ok=_wh_ok)
     if errs:
         print("PRODUCTION STARTUP REFUSED:")
         for e in errs:
