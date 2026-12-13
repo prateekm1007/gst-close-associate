@@ -98,6 +98,13 @@ explicit `retention_until`; legal holds are indefinite. One central resolver
 client deletion; no path may override it. Where statutory records remain,
 client deletion archives/soft-deletes the client — it never destroys records.
 7.3 Every permitted deletion is audit-logged; repeat sweeps are idempotent.
+7.4 Race safety: statutory-date writes and all deletion operations serialize
+on the database write lock (BEGIN IMMEDIATE across connections); evidence
+purges run recheck-under-lock via durable deletion intents (intent committed
+before any filesystem effect, filesystem failure leaves the row intact with a
+retryable failed intent, recovery re-drives pending intents). A correction
+that lands before the recheck protects the evidence; one that lands after a
+lawful completed deletion applies prospectively only.
 
 ## Article 8 — ITC time limits (Section 16(4)/(5)/(6))
 8.1 Eligibility is evaluated per invoice against an EXPLICIT return-filing/
@@ -167,7 +174,9 @@ hashes, never writes raw tokens to outbox/audit/logs, enforces one role-aware
 password policy (CA >= 12 chars) in every password-setting path, and revokes
 all sessions on completion. 10.3a (R10 corrective) Account-security messages
 (password/MFA reset, jobless) ARE dispatched by the queue (LEFT JOIN — no job
-required); an ENC1 payload is decrypted only in memory immediately before
+required); reset decryption is gated on the server-controlled msg_type
+(only the issuance path can create password_reset messages — caller-supplied
+event ids/keys cannot spoof it); an ENC1 payload is decrypted only in memory immediately before
 delivery over the configured provider connection (plaintext never persisted),
 and undecryptable/expired payloads fail closed with nothing sent. No reset
 token is created unless its delivery can be queued atomically in the same
@@ -210,7 +219,11 @@ parsing/decoding validation with server-recomputed size/hash before any
 workflow effect. 12.2a Revocation is a TOMBSTONE: a revoked firm's row blocks
 ALL authentication for that firm — the global legacy secret never resurrects
 it; in production there is no global fallback at all (firms migrate to
-per-firm credentials first).
+per-firm credentials first). 12.2b Per-firm secrets are AES-256-GCM encrypted
+at rest (enc1: form) under GST_WEBHOOK_SECRET_ENCRYPTION_KEY, required by the
+production gate; startup migrates legacy plaintext actives (tombstones
+preserved, values never audited) and production refuses to start while any
+active plaintext credential remains.
 12.3 Callback deduplication uses an atomic unique claim (provider, tenant,
 event, type) with exact equality — never substring/LIKE matching. Only the
 unique-constraint conflict means duplicate; lock/IO failures surface as 503

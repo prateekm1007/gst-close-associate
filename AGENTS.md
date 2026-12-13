@@ -60,6 +60,9 @@ production gates and supply-chain pinning.
     the CA+step-up API backed by REAL verified+substantively-reviewed evidence
     (audited prev→new; fake refs rejected; approvals on affected FY jobs
     invalidated atomically); read failures fail closed, never 'no date exists'.
+    Deletions serialize with date writes on the DB write lock and purge
+    evidence via durable intents (filesystem failure leaves rows intact for
+    retry; extensions landing before the locked recheck always win).
     One FY's value never affects another FY. Sweeps, purges and client deletion all
     honour it; protected clients are archived/soft-deleted, never destroyed.
 12. **Section 16 time limits are per-invoice against an explicit filing date.**

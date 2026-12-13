@@ -4346,6 +4346,9 @@ class Handler(BaseHTTPRequestHandler):
                 # One throttle audit row per account per rolling window (F-8):
                 # repeated suppressed requests are counted in the detail, not
                 # written as one audit row each (log-flood amplification).
+                # BEGIN IMMEDIATE serializes the check+audit across connections.
+                if not c.in_transaction:
+                    c.execute("BEGIN IMMEDIATE")
                 _prior = c.execute("SELECT COUNT(*) n FROM audit_log WHERE action='password_reset_throttled' AND actor=? AND created_at>=?",
                                    (email, _win_start)).fetchone()["n"]
                 if _prior == 0:
