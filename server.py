@@ -91,10 +91,39 @@ def _active_webhook_plaintext_count(c):
         "SELECT COUNT(*) n FROM firm_webhook_secrets WHERE revoked_at='' AND secret_text!='' AND secret_text NOT LIKE 'enc1:%'").fetchone()["n"]
 
 
+def _try_decrypt_webhook_secret(stored):
+    """Decrypt an enc1: credential: returns plaintext str, or None for any
+    malformed/corrupt/undecryptable value (None is distinct from a legitimately
+    empty plaintext). Never logs or audits values."""
+    s = str(stored or "")
+    if not s.startswith("enc1:"):
+        return None
+    try:
+        _nonce_hex, _ct_b64 = s[5:].split(":", 1)
+        key = _webhook_encryption_key()
+        if not key:
+            return None
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
+        return _AESGCM(key).decrypt(bytes.fromhex(_nonce_hex), base64.b64decode(_ct_b64), b"whsec").decode()
+    except Exception:
+        return None
+
+
 def _webhook_encryption_ready(c):
-    """Production startup verification (P1 §3): a configured 32-byte key AND
-    zero active plaintext credentials remain after startup migration."""
-    return bool(_webhook_encryption_key()) and _active_webhook_plaintext_count(c) == 0
+    """Production startup verification (Gate 3): a configured 32-byte key AND
+    zero active plaintext credentials AND every ACTIVE enc1: credential
+    authenticates under that key. A wrong-but-right-sized key, a tampered or
+    malformed ciphertext therefore refuse production startup. Revoked
+    tombstones are never consulted (they stay revoked regardless)."""
+    if not _webhook_encryption_key():
+        return False
+    if _active_webhook_plaintext_count(c):
+        return False
+    for _row in c.execute(
+            "SELECT secret_text FROM firm_webhook_secrets WHERE revoked_at='' AND secret_text LIKE 'enc1:%'"):
+        if _try_decrypt_webhook_secret(_row["secret_text"]) is None:
+            return False
+    return True
 
 
 def _decrypt_webhook_secret(stored):
@@ -103,15 +132,8 @@ def _decrypt_webhook_secret(stored):
     s = str(stored or "")
     if not s.startswith("enc1:"):
         return s
-    try:
-        _nonce_hex, _ct_b64 = s[5:].split(":", 1)
-        key = _webhook_encryption_key()
-        if not key:
-            return ""
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM as _AESGCM
-        return _AESGCM(key).decrypt(bytes.fromhex(_nonce_hex), base64.b64decode(_ct_b64), b"whsec").decode()
-    except Exception:
-        return ""
+    _pt = _try_decrypt_webhook_secret(s)
+    return _pt if _pt is not None else ""
 
 
 def _provider_scheme(url):
@@ -1343,6 +1365,58 @@ def conn():
     return c
 
 
+def _legacy_reset_link_genuine(c, comm):
+    """Gate 2: a legacy communications row may be promoted to
+    msg_type='password_reset' ONLY if it links to a genuine password_resets
+    record: the event suffix must be the 16-hex prefix of that record's
+    token_hash, the record's user must belong to the row's firm, and the
+    user's email must equal the row recipient. Where the ENC1 payload is
+    decryptable in this environment, the decrypted token's full SHA-256
+    must equal the linked token_hash. The `pwreset:` prefix alone (caller-
+    controllable via idempotency keys) proves NOTHING."""
+    _ev = str(comm.get("event_id") or "")
+    if not _ev.startswith("pwreset:"):
+        return False
+    _suffix = _ev[len("pwreset:"):]
+    if not re.fullmatch(r"[0-9a-f]{16}", _suffix):
+        return False
+    _cands = c.execute(
+        "SELECT pr.token_hash FROM password_resets pr JOIN users u ON u.id=pr.user_id"
+        " WHERE pr.token_hash LIKE ? AND u.firm_id=? AND lower(u.email)=lower(?)",
+        (_suffix + "%", comm.get("firm_id") or "", comm.get("to_addr") or "")).fetchall()
+    if not _cands:
+        return False
+    _body = comm.get("body") or ""
+    _tok = _decrypt_reset_token_from_body(_body) if "ENC1:" in _body else None
+    if _tok is not None:
+        return any(sha256_hex(_tok) == _cand["token_hash"] for _cand in _cands)
+    # Payload not decryptable here (no/wrong reset key in this environment)
+    # or legacy non-ENC1 format: the 64-bit token-hash prefix bound to
+    # firm+recipient account is the strongest verifiable link; the
+    # dispatcher still re-verifies decryptability, expiry and single-use
+    # at delivery and fails closed.
+    return True
+
+
+def _backfill_legacy_pwreset_types(c):
+    """Promote ONLY genuinely-linked legacy reset rows (Gate 2). Unverifiable
+    rows remain ordinary messages forever (never reach token lookup).
+    Returns the number promoted. Errors propagate (no silent swallow)."""
+    _rows = [dict(r) for r in c.execute(
+        "SELECT * FROM communications WHERE event_id LIKE 'pwreset:%'"
+        " AND status IN ('queued','failed','processing')"
+        " AND (msg_type IS NULL OR msg_type='' OR msg_type='message')")]
+    _promoted = 0
+    for _r in _rows:
+        if _legacy_reset_link_genuine(c, _r):
+            c.execute("UPDATE communications SET msg_type='password_reset' WHERE id=?"
+                      " AND (msg_type IS NULL OR msg_type='' OR msg_type='message')", (_r["id"],))
+            audit(c, _r["firm_id"], None, "system:migration", "legacy_pwreset_backfilled",
+                  f"comm={_r['id']} verified_token_link=1")
+            _promoted += 1
+    return _promoted
+
+
 def migrate(c):
     c.executescript(SCHEMA)
     for table, cols in MIGRATIONS.items():
@@ -1352,13 +1426,12 @@ def migrate(c):
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
     # R3: NO automatic demo-password restoration. Users without a password hash
     # stay locked out until the bootstrap/reset process sets one explicitly.
-    # Server-controlled message typing (P1): pre-existing queued reset mails keep
-    # their decryption path via backfill from their pwreset: event markers.
-    try:
-        c.execute("UPDATE communications SET msg_type='password_reset' WHERE event_id LIKE 'pwreset:%'"
-                  " AND status IN ('queued','failed','processing') AND (msg_type IS NULL OR msg_type='message')")
-    except Exception:
-        pass
+    # Server-controlled message typing (Gate 2): legacy queued reset mails are
+    # backfilled ONLY when cryptographically linked to a genuine
+    # password_resets record for the same firm+recipient (event marker alone
+    # is caller-controllable and is never proof). No silent exception
+    # handling: migration failures propagate observably.
+    _backfill_legacy_pwreset_types(c)
     # Legacy deletion intents (evidence-only era): row_id mirrors evidence_id.
     c.execute("UPDATE deletion_intents SET row_id=evidence_id WHERE (row_id IS NULL OR row_id='') AND evidence_id!=''")
     c.commit()
@@ -2818,11 +2891,16 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
             _tok = _decrypt_reset_token_from_body(m["body"])
             _pr = c.execute("SELECT * FROM password_resets WHERE token_hash=?",
                             (sha256_hex(_tok),)).fetchone() if _tok else None
-            if not (_pr and not _pr["used_at"] and _pr["expires_at"] >= utcnow().strftime("%Y-%m-%d %H:%M:%S")):
+            _bind_ok = False
+            if _pr:
+                _u = c.execute("SELECT firm_id,email FROM users WHERE id=?", (_pr["user_id"],)).fetchone()
+                _bind_ok = bool(_u and _u["firm_id"] == m["firm_id"]
+                                and (_u["email"] or "").lower() == (m["to_addr"] or "").lower())
+            if not (_pr and _bind_ok and not _pr["used_at"] and _pr["expires_at"] >= utcnow().strftime("%Y-%m-%d %H:%M:%S")):
                 attempts = (m["attempts"] or 0) + 1
                 new_status = "dead_letter" if attempts >= COMMS_MAX_ATTEMPTS else "failed"
                 c.execute("UPDATE communications SET status=?, attempts=?, claim_token='',"
-                          " last_error='reset delivery refused: payload undecryptable or token expired/consumed (fail closed, nothing sent)' WHERE id=?",
+                          " last_error='reset delivery refused: payload undecryptable, token expired/consumed, or recipient/firm unbound (fail closed, nothing sent)' WHERE id=?",
                           (new_status, attempts, m["id"]))
                 audit(c, firm, m["job_id"], actor, "comm_delivery_failed" + ("_dead_letter" if new_status == "dead_letter" else ""),
                       "reset payload undecryptable/expired; not dispatched")
