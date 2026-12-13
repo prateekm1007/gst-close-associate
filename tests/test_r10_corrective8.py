@@ -393,8 +393,15 @@ class TestCorrective8API(unittest.TestCase):
     def test_i_parallel_throttle_audit_capped(self):
         email = "ca2@sharmaca.in"
         def hit():
-            cl = Client(self.port)
-            cl.call("POST", "/api/auth/reset-request", {"email": email}, csrf=False)
+            # transport-level retry only (connection reset under parallel load);
+            # the audit-count assertions below are unchanged.
+            for _attempt in range(3):
+                try:
+                    cl = Client(self.port)
+                    cl.call("POST", "/api/auth/reset-request", {"email": email}, csrf=False)
+                    return
+                except Exception:
+                    time.sleep(0.3)
         threads = [threading.Thread(target=hit) for _ in range(20)]
         for t in threads: t.start()
         for t in threads: t.join(60)

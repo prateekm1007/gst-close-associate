@@ -30,6 +30,14 @@ SOURCE_REGISTRY = [
      "publisher": "GST Portal / CBIC advisories", "effective": "2024-10-01"},
     {"id": "qrmp-scheme", "title": "QRMP scheme - quarterly GSTR-1 (13th), state-wise quarterly GSTR-3B (22nd/24th), PMT-06 (25th), IFF (13th), GSTR-2BQ on 14th",
      "publisher": "CBIC notifications (verify current notification at deployment)", "effective": "2021-01-01"},
+    {"id": "cgst-rules-rule37", "title": "CGST Rules Rule 37 - reversal of ITC for non-payment to supplier within 180 days, proportionate to unpaid amount (NN 19/2022-CT dt 28.09.2022; proportionate restoration NN 26/2022-CT dt 26.12.2022 w.e.f. 01.10.2022)",
+     "publisher": "CBIC", "effective": "2022-10-01"},
+    {"id": "cgst-act-s16-2-b", "title": "CGST Act Section 16(2)(b) - receipt of goods or services condition incl. Explanation (deemed receipt on direction/title transfer) and lots/instalments proviso",
+     "publisher": "Government of India (bare Act)", "effective": "2017-07-01"},
+    {"id": "cbic-circular-241-35-2024-gst", "title": "CBIC Circular 241/35/2024-GST dated 31.12.2024 - Section 16(2)(b) deemed receipt at EXW handover to transporter",
+     "publisher": "CBIC", "effective": "2024-12-31"},
+    {"id": "cgst-rules-rule61-qrmp", "title": "CGST Rules Rule 61(6) - QRMP quarterly GSTR-3B due dates by state category (22nd Category A incl. UTs 26/31/34/35; 24th Category B), substituted w.e.f. 01.01.2021 (NN 82/2020-CT)",
+     "publisher": "CBIC", "effective": "2021-01-01"},
 ]
 
 

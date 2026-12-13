@@ -22,7 +22,10 @@ GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
 
 # Versioned rule set (Rule 6): every summary stamps the rules that produced it,
 # so a future statutory change is a new version, never a silent edit.
-RULE_SET_VERSION = "GST-RULES-2026.1"
+# GST-RULES-2026.2 (Gate 6): adds Rule 37 proportionate reversal/re-avail
+# (NN 19/2022-CT as restored proportionately by NN 26/2022-CT) and the
+# Section 16(2)(b) receipt gate incl. lots proviso + Circular 241/35/2024-GST.
+RULE_SET_VERSION = "GST-RULES-2026.2"
 RULE_SET_EFFECTIVE = "2026-04-01"
 
 DOC_INV, DOC_CN, DOC_DN = "INV", "CN", "DN"
@@ -207,8 +210,92 @@ def itc_category(row):
     return "unknown"
 
 
-# QRMP quarterly GSTR-3B due day by state category (Notification-based schedule,
-# FY2026-27): Category X -> 22nd, Category Y -> 24th. GSTR-1 quarterly -> 13th.
+def receipt_assessment(row):
+    """Section 16(2)(b) receipt gate data (Gate 6). Authorities: CGST Act
+    s.16(2)(b) + Explanation (deemed receipt on direction incl. title
+    transfer before/during movement; services to any person on direction
+    and account — Explanation substituted w.e.f. 01.02.2019); s.16(2)
+    proviso (goods in lots/instalments: credit on receipt of last lot);
+    Circular 241/35/2024-GST dt 31.12.2024 (EXW handover to transporter =
+    deemed receipt). Conservative product model for partial/lot receipt:
+    claim-ready never exceeds the received fraction (receipt_value /
+    taxable) until receipt is complete — never over-claims vs the statute.
+    Returns {status, fraction(Decimal)}: received | partial |
+    partial_unquantified | not_received | unrecorded | unknown."""
+    st = str(row.get("receipt_status") or "").strip().lower()
+    if st == "received":
+        return {"status": "received", "fraction": Decimal("1")}
+    if st == "partial":
+        try:
+            rv = D(str(row.get("receipt_value") or "").replace(",", "").strip())
+        except Exception:
+            return {"status": "partial_unquantified", "fraction": Decimal("0")}
+        taxable = abs(D(row.get("taxable") or 0))
+        if rv <= 0 or taxable <= 0:
+            return {"status": "partial_unquantified", "fraction": Decimal("0")}
+        frac = rv / taxable
+        if frac >= 1:
+            return {"status": "received", "fraction": Decimal("1")}
+        return {"status": "partial", "fraction": frac}
+    if st == "not_received":
+        return {"status": "not_received", "fraction": Decimal("0")}
+    if st == "":
+        return {"status": "unrecorded", "fraction": Decimal("0")}
+    return {"status": "unknown", "fraction": Decimal("0")}
+
+
+def rule37_assessment(row, eval_date, total):
+    """Rule 37 180-day non-payment position (Gate 6). Authorities: CGST
+    Rule 37(1) substituted w.e.f. 01.10.2022 (NN 19/2022-CT dt 28.09.2022),
+    proportionate-to-unpaid restored retrospectively w.e.f. 01.10.2022 by
+    NN 26/2022-CT dt 26.12.2022; s.16(2) second proviso (180 days from
+    invoice issue; RCM supplies excluded), third proviso + Rule 37(2)
+    (re-avail on subsequent payment), Rule 37(4) (s.16(4) does not bar
+    re-availment); Rule 37(1) provisos (Schedule I supplies and s.15(2)(b)
+    additions deemed paid). `paid_amount`/`paid_date` are the recipient's
+    cumulative payment record for value+tax on this invoice as of the
+    evaluation date. Returns provenance dict; status one of deemed_paid,
+    not_evaluable, invalid_amount, not_applicable_zero_total,
+    within_180_days, paid_in_full, reavail, reversal_due."""
+    if truthy(row.get("payment_deemed_paid")):
+        return {"status": "deemed_paid"}
+    inv = _parse_invoice_date(row.get("date"))
+    if inv is None:
+        return {"status": "not_evaluable", "reason": "invoice_date_unparseable"}
+    deadline = _add_days(inv, 180)
+    prov = {"invoice_date": inv.isoformat(), "deadline_180d": deadline.isoformat()}
+    raw = str(row.get("paid_amount") or "").strip()
+    try:
+        paid = D(raw.replace(",", "")) if raw else Decimal("0")
+    except Exception:
+        return {"status": "invalid_amount", **prov}
+    paid_date = _parse_invoice_date(row.get("paid_date"))
+    prov["paid_amount"] = str(q(paid))
+    prov["paid_date"] = paid_date.isoformat() if paid_date else None
+    if eval_date is None:
+        return {"status": "not_evaluable", "reason": "evaluation_date_unavailable", **prov}
+    if total <= 0:
+        return {"status": "not_applicable_zero_total", **prov}
+    if eval_date <= deadline:
+        return {"status": "within_180_days", **prov}
+    unpaid = total - paid
+    if unpaid < 0:
+        unpaid = Decimal("0")
+    prov["unpaid_amount"] = str(q(unpaid))
+    if unpaid == 0:
+        return {"status": "reavail" if (paid_date and paid_date > deadline) else "paid_in_full", **prov}
+    paid_fraction = (paid / total) if paid > 0 else Decimal("0")
+    if paid_fraction > 1:
+        paid_fraction = Decimal("1")
+    return {"status": "reversal_due", "paid_fraction": paid_fraction, **prov}
+
+
+# QRMP quarterly GSTR-3B due day by state category — CGST Rule 61(6) as
+# substituted w.e.f. 01.01.2021 (NN 82/2020-CT dt 10.11.2020; scheme per
+# NN 84/2020-CT dt 10.11.2020 + Circular 143/13/2020-GST): Category X -> 22nd,
+# Category Y -> 24th. Gate-6 re-verification (2026-12): the code set below
+# matches Rule 61 exactly incl. UTs (26 Daman&Diu/Dadra&Nagar Haveli,
+# 31 Lakshadweep, 34 Puducherry, 35 A&N); tested in test_r10_corrective12.
 # PMT-06 monthly payment -> 25th. IFF -> 13th. Verify against portal at deployment;
 # the table is versioned via RULE_SET_VERSION.
 QRMP_3B_CATEGORY_X = {"22", "23", "24", "27", "29", "30", "32", "33", "36", "37",  # CG MP GJ MH KA GA KL TN TS AP
@@ -468,6 +555,14 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     isd_verified_keys = set(isd_verified_keys or set())
     books = aggregate_line_rows(list(books))
     portal = aggregate_line_rows(list(portal))
+    # Gate 6 tracked regimes (per run, INV rows): receipt/payment enforcement
+    # activates when the purchase register actually carries receipt/payment
+    # tracking for this job. Untracked legacy datasets are labelled
+    # NOT_TRACKED in per-invoice provenance + summary counts (never silent).
+    _receipt_tracked = any(norm_doc_type(b) == DOC_INV and (str(b.get("receipt_status") or "").strip() or str(b.get("receipt_value") or "").strip()) for b in books)
+    _payment_tracked = any(norm_doc_type(b) == DOC_INV and (str(b.get("paid_amount") or "").strip() or str(b.get("paid_date") or "").strip() or truthy(b.get("payment_deemed_paid"))) for b in books)
+    _rule37_reversal_total = Decimal("0")
+    _receipt_untracked_count = 0
     portal_by_key = {}
     for p in portal:
         portal_by_key.setdefault(match_key(p), []).append(p)
@@ -801,7 +896,29 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 f"Import invoice {b.get('invoice_no')}: IGST via bill of entry (tax Rs {s_tax}), claimed outside GSTR-2B matching.",
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
                 f"books:{b.get('invoice_no')} import")
+            _imp_receipt_prov, _imp_rfrac = None, Decimal("1")
+            if doc == DOC_INV and _receipt_tracked:
+                _ra = receipt_assessment(b)
+                _imp_receipt_prov = {"tracked": True, "status": _ra["status"], "fraction": str(_ra["fraction"])}
+                if _ra["status"] == "partial":
+                    blk("RECEIPT_PARTIAL"); _imp_rfrac = _ra["fraction"]
+                    exc("RECEIPT_PARTIAL", "high", b,
+                        f"Goods/services for {b.get('invoice_no')} received only in part (Rs {q(abs(D(b.get('receipt_value') or 0)))} of taxable Rs {q(abs(D(b.get('taxable') or 0)))}); claim-ready limited to the received fraction (Section 16(2)(b), lots proviso).",
+                        "Record complete receipt incl. final lot to claim the balance.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt=partial fraction={_ra['fraction']} s16(2)(b)")
+                elif _ra["status"] != "received":
+                    _code = "RECEIPT_PARTIAL_UNQUANTIFIED" if _ra["status"] == "partial_unquantified" else "RECEIPT_NOT_EVIDENCED"
+                    blk(_code)
+                    exc(_code, "high", b,
+                        f"Receipt of goods/services for {b.get('invoice_no')} is not evidenced (receipt_status={_ra['status']}); Section 16(2)(b) blocks claim-readiness.",
+                        "Record goods/services receipt evidence before claiming.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt={_ra['status']} s16(2)(b)")
             _dec, _ready = _eligibility_decision(row_blockers, key, "import", s_tax, _imp_verified, (b.get("invoice_no") or "").strip())
+            if doc == DOC_INV and _dec["blockers"] and set(_dec["blockers"]) <= {"RECEIPT_PARTIAL"}:
+                _ready = q(_imp_verified * _imp_rfrac)
+                _dec["claim_ready_amount"] = str(q(_ready)); _dec["proportional_gate"] = True
+            if _imp_receipt_prov is not None:
+                _dec["receipt"] = _imp_receipt_prov
             if doc == DOC_CN:
                 _ready = _imp_verified
                 _dec["claim_ready_amount"] = str(q(_ready))
@@ -839,7 +956,29 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 _isd_verified = s_tax
             buckets["isd_verified"] += _isd_verified
             buckets["isd_itc"] += s_tax
+            _isd_receipt_prov, _isd_rfrac = None, Decimal("1")
+            if doc == DOC_INV and _receipt_tracked:
+                _ra = receipt_assessment(b)
+                _isd_receipt_prov = {"tracked": True, "status": _ra["status"], "fraction": str(_ra["fraction"])}
+                if _ra["status"] == "partial":
+                    blk("RECEIPT_PARTIAL"); _isd_rfrac = _ra["fraction"]
+                    exc("RECEIPT_PARTIAL", "high", b,
+                        f"Goods/services for {b.get('invoice_no')} received only in part (Rs {q(abs(D(b.get('receipt_value') or 0)))} of taxable Rs {q(abs(D(b.get('taxable') or 0)))}); claim-ready limited to the received fraction (Section 16(2)(b), lots proviso).",
+                        "Record complete receipt incl. final lot to claim the balance.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt=partial fraction={_ra['fraction']} s16(2)(b)")
+                elif _ra["status"] != "received":
+                    _code = "RECEIPT_PARTIAL_UNQUANTIFIED" if _ra["status"] == "partial_unquantified" else "RECEIPT_NOT_EVIDENCED"
+                    blk(_code)
+                    exc(_code, "high", b,
+                        f"Receipt of goods/services for {b.get('invoice_no')} is not evidenced (receipt_status={_ra['status']}); Section 16(2)(b) blocks claim-readiness.",
+                        "Record goods/services receipt evidence before claiming.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt={_ra['status']} s16(2)(b)")
             _dec, _ready = _eligibility_decision(row_blockers, key, "isd", s_tax, _isd_verified, (b.get("invoice_no") or "").strip())
+            if doc == DOC_INV and _dec["blockers"] and set(_dec["blockers"]) <= {"RECEIPT_PARTIAL"}:
+                _ready = q(_isd_verified * _isd_rfrac)
+                _dec["claim_ready_amount"] = str(q(_ready)); _dec["proportional_gate"] = True
+            if _isd_receipt_prov is not None:
+                _dec["receipt"] = _isd_receipt_prov
             if doc == DOC_CN:
                 _ready = _isd_verified
                 _dec["claim_ready_amount"] = str(q(_ready))
@@ -994,6 +1133,50 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             elif not gate_applied and status.startswith("MATCHED"):
                 buckets["eligible"] += s_tax; row_verified = s_tax
 
+        _receipt_prov = None
+        _rule37_prov = None
+        _prop_frac = Decimal("1")
+        if doc == DOC_INV:
+            _ra = receipt_assessment(b)
+            if _receipt_tracked:
+                _receipt_prov = {"tracked": True, "status": _ra["status"], "fraction": str(_ra["fraction"])}
+                if _ra["status"] == "partial":
+                    blk("RECEIPT_PARTIAL")
+                    exc("RECEIPT_PARTIAL", "high", b,
+                        f"Goods/services for {b.get('invoice_no')} received only in part (Rs {q(abs(D(b.get('receipt_value') or 0)))} of taxable Rs {q(abs(D(b.get('taxable') or 0)))}); claim-ready limited to the received fraction until the last lot is received (Section 16(2)(b) and lots proviso).",
+                        "Record complete receipt (GRN/service acceptance incl. final lot) to claim the balance.", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt=partial fraction={_ra['fraction']} s16(2)(b)")
+                    _prop_frac *= _ra["fraction"]
+                elif _ra["status"] != "received":
+                    _code = "RECEIPT_PARTIAL_UNQUANTIFIED" if _ra["status"] == "partial_unquantified" else "RECEIPT_NOT_EVIDENCED"
+                    blk(_code)
+                    exc(_code, "high", b,
+                        f"Receipt of goods/services for {b.get('invoice_no')} is not evidenced (receipt_status={_ra['status']}); Section 16(2)(b) blocks claim-readiness until receipt is recorded.",
+                        "Record goods/services receipt evidence (GRN/service acceptance; deemed receipt per Explanation incl. Circular 241/35/2024-GST EXW handover where applicable).", "staff", True,
+                        f"books:{b.get('invoice_no')} receipt={_ra['status']} s16(2)(b)")
+            else:
+                _receipt_prov = {"tracked": False, "status": "NOT_TRACKED"}
+                _receipt_untracked_count += 1
+            if not truthy(b.get("rcm_flag")):
+                _r37 = rule37_assessment(b, _claim_date, total_b)
+                _rule37_prov = {kk: (str(vv) if isinstance(vv, Decimal) else vv) for kk, vv in _r37.items()}
+                _rule37_prov["tracked"] = _payment_tracked
+                if _payment_tracked and _r37["status"] == "reversal_due" and row_verified:
+                    blk("RULE37_REVERSAL")
+                    _rev_amt = q(abs(row_verified) * (Decimal("1") - _r37["paid_fraction"]))
+                    _rule37_reversal_total += _rev_amt
+                    exc("RULE37_REVERSAL", "high", b,
+                        f"ITC availed on {b.get('invoice_no')} (invoice {_r37.get('invoice_date')}, 180-day deadline {_r37.get('deadline_180d')}): Rs {_r37.get('unpaid_amount')} of value+tax remains unpaid at evaluation {_claim_date.isoformat() if _claim_date else 'UNAVAILABLE'}; proportionate ITC of Rs {_rev_amt} must be paid/reversed in GSTR-3B under Rule 37 (re-avail on subsequent payment).",
+                        "Pay the supplier value+tax or reverse the proportionate ITC; record payment evidence to re-avail.", "staff", True,
+                        f"books:{b.get('invoice_no')} rule37 unpaid={_r37.get('unpaid_amount')} reversal={_rev_amt} deadline180={_r37.get('deadline_180d')}")
+                    _prop_frac *= _r37["paid_fraction"]
+                elif _payment_tracked and _r37["status"] == "invalid_amount" and row_verified:
+                    blk("RULE37_PAYMENT_DATA_INVALID")
+                    exc("RULE37_PAYMENT_DATA_INVALID", "high", b,
+                        f"Payment tracking data for {b.get('invoice_no')} is unparseable (paid_amount={b.get('paid_amount')!r}); the Rule 37 position cannot be evaluated (fail closed).",
+                        "Correct the paid_amount recorded for this invoice.", "staff", True,
+                        f"books:{b.get('invoice_no')} rule37_paid_amount_invalid")
+
         if doc == DOC_CN and status != "AMENDED_SUPERSEDED":
             # A credit note's reduction ALWAYS applies to potential/verified/
             # claim-ready layers; its blockers still raise exceptions and block
@@ -1006,6 +1189,17 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             _ready = row_verified
             _dec["claim_ready_amount"] = str(q(_ready))
             _dec["cn_reduction_always_applies"] = True
+        if doc == DOC_INV and _dec["blockers"] and set(_dec["blockers"]) <= {"RECEIPT_PARTIAL", "RULE37_REVERSAL"}:
+            # Gate 6 proportional gates: ONLY these blockers present (post
+            # resolution filtering) -> claim-ready limited to the received /
+            # paid fraction. Any other blocker keeps ready at 0 (binary gate).
+            _ready = q(row_verified * _prop_frac)
+            _dec["claim_ready_amount"] = str(q(_ready))
+            _dec["proportional_gate"] = True
+        if _receipt_prov is not None:
+            _dec["receipt"] = _receipt_prov
+        if _rule37_prov is not None:
+            _dec["rule37"] = _rule37_prov
         _dec["s16"] = _s16_prov
         if _s16_exc_applied: _dec["s16_exception_applied"] = True
         layer_totals["potential"] += row_potential
@@ -1055,6 +1249,9 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         "potential_eligibility": {k: str(q(v)) for k, v in buckets.items()},
         "itc_at_risk": str(q(book_reported - claim_ready)),
         "ca_approved_itc": None,
+        "rule37_reversal_amount": str(q(_rule37_reversal_total)),
+        "rule37_tracked": _payment_tracked, "receipt_tracked": _receipt_tracked,
+        "receipt_not_tracked_count": _receipt_untracked_count,
         "rule_set_version": RULE_SET_VERSION, "rule_set_effective": RULE_SET_EFFECTIVE,
         "eligibility_basis": "preliminary_rule_based_potential_NOT_legal_entitlement",
         "provenance": "per-invoice evidence strings on every result; IMS/category provenance recorded per matched row",

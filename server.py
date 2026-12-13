@@ -1247,7 +1247,9 @@ CREATE TABLE IF NOT EXISTS invoices(id TEXT PRIMARY KEY, firm_id TEXT, job_id TE
   cess TEXT DEFAULT '0', doc_type TEXT DEFAULT 'INV', ims_status TEXT DEFAULT '', itc_category TEXT DEFAULT '',
   place_of_supply TEXT DEFAULT '', recipient_gstin TEXT DEFAULT '', rcm_flag TEXT DEFAULT '', rcm_tax_paid TEXT DEFAULT '',
   import_flag TEXT DEFAULT '', isd_flag TEXT DEFAULT '', is_amendment TEXT DEFAULT '', amends_invoice_no TEXT DEFAULT '',
-  original_invoice_no TEXT DEFAULT '', document_id TEXT DEFAULT '', document_version INT DEFAULT 1);
+  original_invoice_no TEXT DEFAULT '', document_id TEXT DEFAULT '', document_version INT DEFAULT 1,
+  receipt_status TEXT DEFAULT '', receipt_value TEXT DEFAULT '', paid_amount TEXT DEFAULT '',
+  paid_date TEXT DEFAULT '', payment_deemed_paid TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, filename TEXT, kind TEXT,
   content_hash TEXT, extracted TEXT, confidence TEXT, version_no INT DEFAULT 1, idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS exceptions(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, fingerprint TEXT, type TEXT,
@@ -1320,7 +1322,10 @@ MIGRATIONS = {
                  ("blocked_credit_flag", "TEXT DEFAULT ''"), ("rcm_payment_ref", "TEXT DEFAULT ''"),
                  ("original_invoice_date", "TEXT DEFAULT ''"),
                  ("blocked_category", "TEXT DEFAULT ''"), ("blocked_source", "TEXT DEFAULT ''"),
-                 ("blocked_rule_version", "TEXT DEFAULT ''"), ("blocked_reviewer", "TEXT DEFAULT ''")],
+                 ("blocked_rule_version", "TEXT DEFAULT ''"), ("blocked_reviewer", "TEXT DEFAULT ''"),
+              ("receipt_status", "TEXT DEFAULT ''"), ("receipt_value", "TEXT DEFAULT ''"),
+              ("paid_amount", "TEXT DEFAULT ''"), ("paid_date", "TEXT DEFAULT ''"),
+              ("payment_deemed_paid", "TEXT DEFAULT ''")],
     "recon_results": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence", "TEXT DEFAULT ''"),
                       ("blockers", "TEXT DEFAULT '[]'"), ("eligibility", "TEXT DEFAULT '{}'")],
 }
@@ -1662,7 +1667,8 @@ INV_FIELDS = ["invoice_no", "date", "supplier_gstin", "supplier_name", "taxable"
               "rcm_flag", "rcm_tax_paid", "import_flag", "isd_flag", "is_amendment", "amends_invoice_no", "original_invoice_no",
               "source_level", "ims_applicable", "itc_category_applicable", "boe_no", "import_igst_ref",
               "isd_document_ref", "blocked_credit_flag", "rcm_payment_ref", "original_invoice_date",
-              "blocked_category", "blocked_source", "blocked_rule_version", "blocked_reviewer"]
+              "blocked_category", "blocked_source", "blocked_rule_version", "blocked_reviewer",
+              "receipt_status", "receipt_value", "paid_amount", "paid_date", "payment_deemed_paid"]
 
 
 def _doc_version(c, firm_id, job_id, kind):
@@ -1891,7 +1897,8 @@ def fingerprint(exc):
 
 def _data_hash(c, job_id):
     rows = c.execute("SELECT source,invoice_no,supplier_gstin,doc_type,taxable,cgst,sgst,igst,cess,total,ims_status,itc_category,"
-                     "rcm_flag,import_flag,isd_flag,amends_invoice_no,original_invoice_no FROM invoices WHERE job_id=?"
+                     "rcm_flag,import_flag,isd_flag,amends_invoice_no,original_invoice_no,receipt_status,receipt_value,"
+                     "paid_amount,paid_date,payment_deemed_paid FROM invoices WHERE job_id=?"
                      " ORDER BY source,supplier_gstin,invoice_no,doc_type,taxable", (job_id,)).fetchall()
     return sha256_hex(json.dumps([dict(r) for r in rows], sort_keys=True))
 
@@ -4549,6 +4556,12 @@ class Handler(BaseHTTPRequestHandler):
         if u:
             # R10 §9: bounded rolling-window limits by account and IP; generic response
             # is unchanged either way (no enumeration oracle), throttling is audited.
+            # Gate 2/3 regression hardening: BEGIN IMMEDIATE BEFORE the cap counts
+            # serializes count-check + issuance/audit across connections — parallel
+            # handlers can no longer all read _acct<3 from one snapshot and bypass
+            # the cap (observed flake: 20 parallel requests, zero throttle audits).
+            if not c.in_transaction:
+                c.execute("BEGIN IMMEDIATE")
             _win_start = (utcnow() - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
             _acct = c.execute("SELECT COUNT(*) n FROM password_resets pr JOIN users uu ON uu.id=pr.user_id "
                               "WHERE uu.email=? AND pr.created_at>=?", (email, _win_start)).fetchone()["n"]
@@ -4557,9 +4570,7 @@ class Handler(BaseHTTPRequestHandler):
                 # One throttle audit row per account per rolling window (F-8):
                 # repeated suppressed requests are counted in the detail, not
                 # written as one audit row each (log-flood amplification).
-                # BEGIN IMMEDIATE serializes the check+audit across connections.
-                if not c.in_transaction:
-                    c.execute("BEGIN IMMEDIATE")
+                # (already under BEGIN IMMEDIATE from above: check+audit serialized)
                 _prior = c.execute("SELECT COUNT(*) n FROM audit_log WHERE action='password_reset_throttled' AND actor=? AND created_at>=?",
                                    (email, _win_start)).fetchone()["n"]
                 if _prior == 0:
