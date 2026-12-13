@@ -1,3 +1,4 @@
+Read constitution.md in full. Paste the PREFLIGHT block into the PR description before any code change.
 # AGENTS.md — GST Close Associate (version 1.2, R10)
 
 Practical working rules for every human or AI contributor. The binding domain
