@@ -46,14 +46,17 @@ class TestHttpsSchemeUnit(unittest.TestCase):
             server.PRODUCTION_MODE = saved
 
     def test_redirect_downgrade_refused(self):
+        # Superseded expectation (round-5 §1): ALL redirects are now refused for
+        # credential-bearing provider dispatch, incl. same-host/cross-host HTTPS.
         h = server._NoDowngradeRedirectHandler()
         from urllib.request import Request
         https_req = Request("https://example.test/send", data=b"{}")
         http_req = Request("http://127.0.0.1:9/send", data=b"{}")
         self.assertIsNone(h.redirect_request(https_req, None, 302, "Found", {}, "http://127.0.0.1:9/x"))
         self.assertIsNone(h.redirect_request(https_req, None, 302, "Found", {}, "HTTP://127.0.0.1:9/x"))
-        self.assertIsNotNone(h.redirect_request(https_req, None, 302, "Found", {}, "https://example.test/other"))
-        self.assertIsNotNone(h.redirect_request(http_req, None, 302, "Found", {}, "http://127.0.0.1:9/other"))
+        self.assertIsNone(h.redirect_request(https_req, None, 307, "Temporary Redirect", {}, "https://example.test/other"))
+        self.assertIsNone(h.redirect_request(https_req, None, 308, "Permanent Redirect", {}, "https://other.test/steal"))
+        self.assertIsNone(h.redirect_request(http_req, None, 302, "Found", {}, "http://127.0.0.1:9/other"))
 
 
 class TestQrmpPeriodUnit(unittest.TestCase):
@@ -367,7 +370,7 @@ class TestCorrective4API(unittest.TestCase):
         # heartbeat extends the lease while the operation runs
         from unittest.mock import patch as _p
         with _p.object(server, "IDM_HEARTBEAT_SECONDS", 0.2):
-            stop = server._idem_start_heartbeat("firm-sharma", "live-key-1", "job:job-cl-acme-2026-11:request-documents")
+            stop, _hb_state = server._idem_start_heartbeat("firm-sharma", "live-key-1", "job:job-cl-acme-2026-11:request-documents")
             try:
                 time.sleep(0.7)
                 c = server.conn()

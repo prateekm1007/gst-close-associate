@@ -130,7 +130,8 @@ ORDER date — whichever is later. No fixed-day proxy may substitute for the
 statutory period. The claim RETURN period is the actual filing period:
 monthly filers by calendar month, QRMP filers by the full quarter containing
 the claim month (GSTR-3B is quarterly; PMT-06 months are not returns).
-Missing/malformed claim periods fail closed. Cancellation order date, effective cancellation date
+Claim periods must be canonical `YYYY-MM` (valid month; suffixes/padding
+rejected, never trimmed); missing/malformed periods fail closed. Cancellation order date, effective cancellation date
 (Section 29(2) permits retrospective specified dates), revocation order date
 and filing date are modelled separately; structured invoice-bound
 S16_EXCEPTION evidence (validated order metadata) plus separate CA
@@ -172,8 +173,10 @@ and undecryptable/expired payloads fail closed with nothing sent. No reset
 token is created unless its delivery can be queued atomically in the same
 transaction (outbox capacity + encryption configured AND a usable email
 provider — URL + secret, parsed-scheme HTTPS mandatory in production
-(case-insensitive; invalid/unsupported schemes and https→http redirect
-downgrades refused at issuance and dispatch)), so a created token can
+(case-insensitive scheme with valid hostname/authority, no userinfo;
+invalid/unsupported schemes refused and ALL provider redirects rejected —
+no cross-origin forwarding of credential-bearing payloads — at issuance
+and dispatch)), so a created token can
 never silently supersede an earlier delivered one; when delivery cannot be
 made no token is created and existing usable tokens are preserved. 10.3b The scheduler worker
 dispatches the outbox AUTOMATICALLY every tick (same core as the manual route),
@@ -228,9 +231,14 @@ immutability/WORM is claimed only when genuinely used.
 committed at claim time with a lease + heartbeat thread; persistent store
 failure rejects the request with 503 before executing anything; completions
 update the placeholder with retry and explicit audit on ultimate failure).
-Live leases are never reclaimed at any age. Expired leases are reconciled
-PER ACTION against committed side effects (documents, evidence, comms,
-approvals, filings, recon runs) before any reclaim; actions without a proven
+Live leases are never reclaimed at any age. Claims carry ownership tokens
+(fencing generations): heartbeat/completion are token-scoped, heartbeat loss
+is detected and audited, and a fenced-out worker can never overwrite the
+newer receipt. Concurrent first-claim races resolve via unique-conflict
+reread (pending/replay/conflict), never an unhandled 500. Expired leases are
+reconciled PER ACTION against claim-bound receipts (documents/evidence carry
+the idempotency key atomically with their side effect — content-hash matches
+alone never prove ownership) before any reclaim; actions without a proven
 reconciler stay pending fail-closed rather than risking duplicates. Replays
 never re-execute.
 

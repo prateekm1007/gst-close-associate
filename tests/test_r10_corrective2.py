@@ -322,7 +322,20 @@ class TestCorrective2API(unittest.TestCase):
                                {"attestation": "I verified this portal filing receipt against acknowledgement ACK-R1"})
         self.assertEqual(code, 200)
         self.ca.call("POST", f"/api/jobs/{job}/run-reconciliation", {})
-        code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "re-approved"})
+        # The persisted actual filing evaluation date keeps the expired row blocked
+        # (soft blocker): reapproval proceeds with an explicit CA override + note.
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "re-approved at actual filing evaluation", "override": True})
+        self.assertEqual(code, 200, data)
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/record-filing",
+                                  {"acknowledgement": "ACK-R1", "filing_date": "2026-11-25",
+                                   "filing_receipt_evidence_id": rid})
+        # Receipt date (2026-11-25) differs from the approval snapshot basis
+        # (recorded today): eligibility changes -> drift invalidation, and the
+        # receipt date is persisted as the filing evaluation date.
+        self.assertEqual(code, 409, data)
+        self.assertEqual(data.get("code"), "FILING_DATE_CUTOFF_PASSED")
+        self.ca.call("POST", f"/api/jobs/{job}/run-reconciliation", {})
+        code, data = self.ca.call("POST", f"/api/jobs/{job}/approve", {"note": "re-approved at verified receipt date"})
         self.assertEqual(code, 200, data)
         code, data = self.ca.call("POST", f"/api/jobs/{job}/record-filing",
                                   {"acknowledgement": "ACK-R1", "filing_date": "2026-11-25",

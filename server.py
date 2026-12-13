@@ -52,29 +52,36 @@ def _provider_scheme(url):
 
 
 def _provider_deliverable(url):
-    """Provider URL usable for delivery in the current mode: parsed scheme must
-    be https in production, http/https otherwise; invalid/unsupported rejected."""
+    """Provider URL usable for delivery in the current mode (corrective §1):
+    parsed lower-cased scheme (https mandatory in production), a VALID host/
+    authority (hostname present, port parseable, no userinfo confusion), and
+    no malformed forms such as 'https:relative'."""
     sch = _provider_scheme(url)
+    if sch not in ("http", "https"):
+        return False
+    try:
+        from urllib.parse import urlsplit
+        _p = urlsplit(str(url or ""))
+        if not _p.hostname:
+            return False
+        _ = _p.port  # raises ValueError on invalid port
+        if _p.username or _p.password:
+            return False
+    except Exception:
+        return False
     if _is_production_mode():
         return sch == "https"
-    return sch in ("http", "https")
+    return True
 
 
 class _NoDowngradeRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse https->http redirect downgrades (corrective §1): a redirect
-    response (None here) makes urllib raise, failing the delivery closed
-    instead of silently resending the (decrypted) payload over cleartext."""
+    """Reject ALL redirects for provider dispatch (corrective §1): credential-
+    bearing payloads (decrypted reset tokens) must never be forwarded — a
+    307/308 to another HTTPS host would otherwise resend the exact body
+    cross-origin. Returning None makes urllib raise, failing closed."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        try:
-            from urllib.parse import urlsplit
-            _old = urlsplit(req.full_url).scheme.lower()
-            _new = urlsplit(newurl).scheme.lower()
-        except Exception:
-            return None
-        if _old == "https" and _new != "https":
-            return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        return None
 
 
 class WebhookClaimUnavailable(Exception):
@@ -286,18 +293,22 @@ def _idem_now_s():
 
 
 def _idem_parse_ts(v):
-    try:
-        return datetime.strptime(str(v)[:19], "%Y-%m-%d %H:%M:%S")
-    except Exception:
-        return None
+    s = str(v or "")[:19]
+    for _fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, _fmt)
+        except Exception:
+            continue
+    return None
 
 
 def _idem_reconcile(c, firm_id, key, endpoint, data=None, claimed_at=""):
     """Reconcile a lease-expired pending claim against already-committed side
-    effects, per job action (R10 corrective §2). Returns a reconstructed
-    response dict when the original operation provably committed, else None.
-    Actions without a reconciler return None AND are not reclaimable (see
-    _idem_action_reclaimable) — the caller keeps them pending fail-closed."""
+    effects, per job action (R10 corrective §2/§4). Uploads/evidence match ONLY
+    on the durable claim receipt (documents/evidence idem_key stamped atomically
+    with the side effect) plus request bindings — a pre-existing identical
+    document can never satisfy a new claim. Returns a reconstructed response
+    dict or None. Actions without a reconciler return None."""
     _parts = endpoint.split(":")
     if len(_parts) != 3:
         return None
@@ -322,40 +333,50 @@ def _idem_reconcile(c, firm_id, key, endpoint, data=None, claimed_at=""):
                           (firm_id, _jid, _ev)).fetchone()
         if not _comm:
             return None
-        _n = c.execute(f"SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status='awaiting_verification'", (_jid,)).fetchone()["n"]
+        _n = c.execute("SELECT COUNT(*) n FROM exceptions WHERE job_id=? AND status='awaiting_verification'", (_jid,)).fetchone()["n"]
         return {"awaiting_verification": _n, "resolved": 0, "evidence_ref": _data.get("evidence_ref", ""),
                 "status": _job["status"] if _job else None, "reconciled": True}
-    if _action in ("upload", "evidence", "exceptions"):
+    if _action == "upload":
+        _doc = c.execute("SELECT * FROM documents WHERE job_id=? AND firm_id=? AND idem_key=? ORDER BY created_at DESC LIMIT 1",
+                         (_jid, firm_id, key)).fetchone()
+        if not _doc:
+            return None
+        _n = c.execute("SELECT COUNT(*) n FROM invoices WHERE document_id=?", (_doc["id"],)).fetchone()["n"]
+        _srow = c.execute("SELECT summary FROM summaries WHERE job_id=?", (_jid,)).fetchone()
+        try:
+            _summary = json.loads(_srow["summary"]) if _srow else {}
+        except Exception:
+            _summary = {}
+        return {"rows": _n, "summary": _summary, "status": _job["status"] if _job else None,
+                "document_id": _doc["id"], "reconciled": True}
+    if _action in ("evidence", "exceptions"):
         _raw = None
         if _data.get("content_base64"):
             try:
                 _raw = base64.b64decode(_data["content_base64"], validate=True)
             except Exception:
                 _raw = None
-        _hashes = set()
-        if _raw is not None:
-            _hashes.add(hashlib.sha256(_raw).hexdigest())
-        if _data.get("content_text"):
-            _hashes.add(hashlib.sha256(str(_data["content_text"]).encode()).hexdigest())
-        if not _hashes:
+        if _raw is None:
             return None
-        _ph = ",".join("?" * len(_hashes))
-        if _action == "upload":
-            _doc = c.execute(f"SELECT * FROM documents WHERE job_id=? AND firm_id=? AND content_hash IN ({_ph}) ORDER BY created_at DESC LIMIT 1",
-                             (_jid, firm_id, *sorted(_hashes))).fetchone()
-            if not _doc:
-                return None
-            _n = c.execute("SELECT COUNT(*) n FROM invoices WHERE document_id=?", (_doc["id"],)).fetchone()["n"]
-            _srow = c.execute("SELECT summary FROM summaries WHERE job_id=?", (_jid,)).fetchone()
-            try:
-                _summary = json.loads(_srow["summary"]) if _srow else {}
-            except Exception:
-                _summary = {}
-            return {"rows": _n, "summary": _summary, "status": _job["status"] if _job else None,
-                    "document_id": _doc["id"], "reconciled": True}
-        _doc = c.execute(f"SELECT * FROM evidence_documents WHERE job_id=? AND firm_id=? AND sha256 IN ({_ph}) ORDER BY created_at DESC LIMIT 1",
-                         (_jid, firm_id, *sorted(_hashes))).fetchone()
+        _sha = hashlib.sha256(_raw).hexdigest()
+        _doc = c.execute("SELECT * FROM evidence_documents WHERE job_id=? AND firm_id=? AND idem_key=? AND sha256=?"
+                         " ORDER BY created_at DESC LIMIT 1", (_jid, firm_id, key, _sha)).fetchone()
         if not _doc:
+            return None
+        # Bindings must match the request: exception-bound docs verify against
+        # their exception's invoice key; job-level docs against the request key.
+        if _doc["exception_id"]:
+            _ex = c.execute("SELECT * FROM exceptions WHERE id=?", (_doc["exception_id"],)).fetchone()
+            if not _ex:
+                return None
+            _want_key = "|".join(gst_engine.match_key(
+                {"supplier_gstin": _ex["supplier_gstin"], "invoice_no": _ex["invoice_no"],
+                 "doc_type": _ex["doc_type"]}))
+        else:
+            _want_key = "|".join(gst_engine.match_key(
+                {"supplier_gstin": _data.get("supplier_gstin", ""), "invoice_no": _data.get("invoice_no", ""),
+                 "doc_type": _data.get("doc_type", "INV")}))
+        if (_doc["invoice_key"] or "") != _want_key or (_doc["purpose"] or "") != str(_data.get("purpose") or ""):
             return None
         return {"evidence_id": _doc["id"], "sha256": _doc["sha256"], "version": _doc["version"], "reconciled": True}
     if _action == "approve":
@@ -419,45 +440,65 @@ def _idem_action_reclaimable(endpoint, data):
     return False
 
 
+def _idem_existing_outcome(c, firm_id, key, endpoint, req_hash, data):
+    """Map an existing claim row to (kind, value) — shared by the normal path
+    and the concurrent-insert race path (corrective §3)."""
+    row = c.execute("SELECT * FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                    (firm_id, key, endpoint)).fetchone()
+    if not row:
+        return None
+    if row["request_hash"] != req_hash:
+        return "conflict", row
+    if row["response_json"]:
+        return "replay", row
+    _now = utcnow()
+    _lease = _idem_parse_ts(row["lease_expires_at"]) if "lease_expires_at" in row.keys() else None
+    if _lease is not None and _lease > _now:
+        return "pending", row
+    if _lease is None:
+        _created = _idem_parse_ts(row["created_at"])
+        if _created is not None and (_now - _created).total_seconds() < 600:
+            return "pending", row
+    _recon = _idem_reconcile(c, firm_id, key, endpoint, data, str(row["created_at"] or ""))
+    if _recon is not None:
+        return "reconciled", _recon
+    if not _idem_action_reclaimable(endpoint, data):
+        return "pending", row
+    return "reclaimable", row
+
+
 def _idem_claim(c, firm_id, key, endpoint, req_hash, data=None):
-    """Durable lease-based idempotency claim (R10 corrective §2). A placeholder
-    is committed BEFORE side effects with a lease + heartbeat. Live leases are
-    never reclaimed regardless of age (long-running operations heartbeat).
-    Expired leases are reconciled per action: committed side effects replay;
-    proven-absent side effects on reclaimable actions reclaim; everything else
-    stays pending fail-closed. Returns (kind, row_or_response)."""
+    """Durable leased idempotency claim (corrective §2/§3). Returns
+    ('claimed', token) | ('replay', row) | ('pending', row) | ('conflict', row)
+    | ('reconciled', response). Simultaneous first claims: the INSERT loser
+    gets sqlite IntegrityError (UNIQUE) — caught, rolled back, and re-read so
+    it returns the winner's pending/replay/conflict outcome instead of 500."""
+    _token = uuid.uuid4().hex
     for _attempt in range(6):
         try:
-            row = c.execute("SELECT * FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
-                            (firm_id, key, endpoint)).fetchone()
-            if row:
-                if row["request_hash"] != req_hash:
-                    return "conflict", row
-                if row["response_json"]:
-                    return "replay", row
-                _now = utcnow()
-                _lease = _idem_parse_ts(row["lease_expires_at"]) if "lease_expires_at" in row.keys() else None
-                if _lease is not None and _lease > _now:
-                    return "pending", row  # live lease (hartbeat keeps it extended)
-                if _lease is None:
-                    _created = _idem_parse_ts(row["created_at"])
-                    if _created is not None and (_now - _created).total_seconds() < 600:
-                        return "pending", row  # legacy rows: pre-lease grace window
-                _recon = _idem_reconcile(c, firm_id, key, endpoint, data, str(row["created_at"] or ""))
-                if _recon is not None:
-                    return "reconciled", _recon
-                if not _idem_action_reclaimable(endpoint, data):
-                    return "pending", row  # fail closed: never blindly reclaim
-                c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
-                          (firm_id, key, endpoint))
-                c.commit()
-                continue
+            _existing = _idem_existing_outcome(c, firm_id, key, endpoint, req_hash, data)
+            if _existing is not None:
+                _kind, _val = _existing
+                if _kind == "reclaimable":
+                    c.execute("DELETE FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                              (firm_id, key, endpoint))
+                    c.commit()
+                    continue
+                return _kind, _val
             _lease_s = (utcnow() + timedelta(seconds=IDM_LEASE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
-            c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at,lease_expires_at,heartbeat_at)"
-                      " VALUES(?,?,?,?,?,datetime('now'),?,datetime('now'))",
-                      (firm_id, key, endpoint, req_hash, "", _lease_s))
+            c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at,lease_expires_at,heartbeat_at,claim_token)"
+                      " VALUES(?,?,?,?,?,datetime('now'),?,datetime('now'),?)",
+                      (firm_id, key, endpoint, req_hash, "", _lease_s, _token))
             c.commit()
-            return "claimed", None
+            return "claimed", _token
+        except sqlite3.IntegrityError as ex:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            if "UNIQUE" not in str(ex).upper():
+                raise
+            continue  # lost the insert race: loop re-reads the winner's claim
         except sqlite3.OperationalError:
             try:
                 c.rollback()
@@ -468,9 +509,17 @@ def _idem_claim(c, firm_id, key, endpoint, req_hash, data=None):
     raise IdempotencyUnavailable("idempotency store busy after retries")
 
 
-def _idem_start_heartbeat(firm_id, key, endpoint):
-    """Keep a live claim's lease extended until the handler finishes, so a
-    legitimate long-running operation is never mistaken for a crashed one."""
+def _idem_start_heartbeat(firm_id, key, endpoint, claim_token=None, state=None):
+    """Extend the claim lease while the operation runs; fencing (corrective §2):
+    heartbeat updates are token-scoped — 0 rows updated means the claim was
+    reclaimed by someone else, recorded in state['lost']; DB failures increment
+    state['failures'] and mark lost after 3 consecutive failures. The handler
+    checks state before recording completion so a fenced-out worker can never
+    overwrite the newer claim's receipt."""
+    if state is None:
+        state = {}
+    state.setdefault("lost", False)
+    state.setdefault("failures", 0)
     _stop = threading.Event()
 
     def _run():
@@ -478,31 +527,51 @@ def _idem_start_heartbeat(firm_id, key, endpoint):
             try:
                 _hc = conn()
                 _lease_s = (utcnow() + timedelta(seconds=IDM_LEASE_SECONDS)).strftime("%Y-%m-%d %H:%M:%S")
-                _hc.execute("UPDATE idempotency_keys SET lease_expires_at=?, heartbeat_at=datetime('now')"
-                            " WHERE firm_id=? AND idem_key=? AND endpoint=? AND response_json=''",
-                            (_lease_s, firm_id, key, endpoint))
+                _q = ("UPDATE idempotency_keys SET lease_expires_at=?, heartbeat_at=datetime('now')"
+                      " WHERE firm_id=? AND idem_key=? AND endpoint=? AND response_json=''"
+                      + (" AND claim_token=?" if claim_token else ""))
+                _params = (_lease_s, firm_id, key, endpoint) + ((claim_token,) if claim_token else ())
+                _cur = _hc.execute(_q, _params)
                 _hc.commit()
+                _rows = _cur.rowcount
                 _hc.close()
+                if _rows == 0:
+                    state["lost"] = True
+                    return
+                state["failures"] = 0
             except Exception:
-                pass
+                state["failures"] = state.get("failures", 0) + 1
+                if state["failures"] >= 3:
+                    state["lost"] = True
+                    return
 
     _t = threading.Thread(target=_run, daemon=True)
     _t.start()
-    return _stop
+    return _stop, state
 
 
-def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json):
-    """Record the captured response into the claimed placeholder row. Retries
-    transient locks; returns True on success. On ultimate failure the caller
-    MUST audit explicitly (the placeholder still prevents re-execution)."""
+def _idem_complete(c, firm_id, key, endpoint, req_hash, resp_json, claim_token=None):
+    """Record the captured response into the claimed placeholder row, fenced by
+    claim_token when supplied (corrective §2): a stale worker whose claim was
+    reclaimed gets False (0 rows, row exists under a newer token) and must not
+    overwrite the newer receipt. Retries transient locks."""
     for _attempt in range(25):
         try:
-            cur = c.execute("UPDATE idempotency_keys SET response_json=? WHERE firm_id=? AND idem_key=? AND endpoint=?",
-                            (resp_json, firm_id, key, endpoint))
-            if not cur.rowcount:
-                c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at)"
-                          " VALUES(?,?,?,?,?,datetime('now'))",
-                          (firm_id, key, endpoint, req_hash, resp_json))
+            if claim_token:
+                cur = c.execute("UPDATE idempotency_keys SET response_json=? WHERE firm_id=? AND idem_key=? AND endpoint=? AND claim_token=?",
+                                (resp_json, firm_id, key, endpoint, claim_token))
+                if not cur.rowcount:
+                    _exists = c.execute("SELECT 1 FROM idempotency_keys WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                                        (firm_id, key, endpoint)).fetchone()
+                    c.commit()
+                    return False  # fenced out (or already completed by the new owner)
+            else:
+                cur = c.execute("UPDATE idempotency_keys SET response_json=? WHERE firm_id=? AND idem_key=? AND endpoint=?",
+                                (resp_json, firm_id, key, endpoint))
+                if not cur.rowcount:
+                    c.execute("INSERT INTO idempotency_keys(firm_id,idem_key,endpoint,request_hash,response_json,created_at,claim_token)"
+                              " VALUES(?,?,?,?,?,datetime('now'),?)",
+                              (firm_id, key, endpoint, req_hash, resp_json, claim_token or ""))
             c.commit()
             return True
         except Exception:
@@ -874,7 +943,7 @@ def _signature_ok(filename, raw):
     return True
 
 
-def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, content_type, raw, actor, invoice_key="", purpose="", meta=None):
+def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, content_type, raw, actor, invoice_key="", purpose="", meta=None, idem_key=""):
     """Store actual document bytes, hash server-side, bind to firm/client/job/exception."""
     doc_id = str(uuid.uuid4())
     sha = hashlib.sha256(raw).hexdigest()
@@ -888,8 +957,8 @@ def _store_evidence(c, firm_id, client_id, job_id, exception_id, filename, conte
     version = c.execute(f"SELECT COUNT(*) n FROM evidence_documents WHERE {scope_q}", (scope_v,)).fetchone()["n"] + 1
     retention = (utcnow() + timedelta(days=int(os.environ.get("GST_EVIDENCE_RETENTION_DAYS", "2920")))).strftime("%Y-%m-%d %H:%M:%S")
     c.execute("INSERT INTO evidence_documents(id,firm_id,client_id,job_id,exception_id,invoice_key,purpose,meta_json,filename,content_type,size_bytes,sha256,storage_path,"
-              "uploaded_by,verified_by,verified_at,version,retention_until,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
-              (doc_id, firm_id, client_id, job_id, exception_id, invoice_key, purpose, json.dumps(meta or {}), filename, content_type, len(raw), sha, rel, actor, "", "", version, retention))
+              "uploaded_by,verified_by,verified_at,version,retention_until,idem_key,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+              (doc_id, firm_id, client_id, job_id, exception_id, invoice_key, purpose, json.dumps(meta or {}), filename, content_type, len(raw), sha, rel, actor, "", "", version, retention, idem_key or ""))
     audit(c, firm_id, job_id, actor, "evidence_uploaded", f"{filename} sha256={sha[:16]} version={version} size={len(raw)}")
     return {"id": doc_id, "sha256": sha, "version": version, "filename": filename}
 
@@ -1050,7 +1119,7 @@ CREATE TABLE IF NOT EXISTS evidence_documents(id TEXT PRIMARY KEY, firm_id TEXT,
   invoice_key TEXT DEFAULT '', purpose TEXT DEFAULT '', meta_json TEXT DEFAULT '{}',
   substantive_verified_by TEXT DEFAULT '', substantive_verified_at TEXT DEFAULT '',
   filename TEXT, content_type TEXT, size_bytes INT, sha256 TEXT, storage_path TEXT, uploaded_by TEXT, verified_by TEXT DEFAULT '',
-  verified_at TEXT DEFAULT '', version INT DEFAULT 1, retention_until TEXT DEFAULT '', created_at TEXT);
+  verified_at TEXT DEFAULT '', version INT DEFAULT 1, retention_until TEXT DEFAULT '', idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS ai_decisions(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, worker_action TEXT, provider TEXT,
   input_hash TEXT, output_json TEXT, confidence REAL, accepted INT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS timing_events(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, actor TEXT, kind TEXT,
@@ -1080,7 +1149,7 @@ CREATE TABLE IF NOT EXISTS invoices(id TEXT PRIMARY KEY, firm_id TEXT, job_id TE
   import_flag TEXT DEFAULT '', isd_flag TEXT DEFAULT '', is_amendment TEXT DEFAULT '', amends_invoice_no TEXT DEFAULT '',
   original_invoice_no TEXT DEFAULT '', document_id TEXT DEFAULT '', document_version INT DEFAULT 1);
 CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, filename TEXT, kind TEXT,
-  content_hash TEXT, extracted TEXT, confidence TEXT, version_no INT DEFAULT 1, created_at TEXT);
+  content_hash TEXT, extracted TEXT, confidence TEXT, version_no INT DEFAULT 1, idem_key TEXT DEFAULT '', created_at TEXT);
 CREATE TABLE IF NOT EXISTS exceptions(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, fingerprint TEXT, type TEXT,
   severity TEXT, invoice_no TEXT, supplier_gstin TEXT, supplier_name TEXT, doc_type TEXT DEFAULT 'INV',
   explanation TEXT, recommended_action TEXT, owner TEXT, blocks_filing INT, evidence TEXT, amount TEXT,
@@ -1097,13 +1166,13 @@ CREATE TABLE IF NOT EXISTS recon_runs(id TEXT PRIMARY KEY, firm_id TEXT, job_id 
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY, firm_id TEXT, job_id TEXT, package_hash TEXT, data_hash TEXT,
   summary_snapshot TEXT, approved_by TEXT, note TEXT, override_used INT DEFAULT 0, invalidated_at TEXT, created_at TEXT);
 CREATE TABLE IF NOT EXISTS idempotency_keys(firm_id TEXT, idem_key TEXT, endpoint TEXT, request_hash TEXT, response_json TEXT,
-  created_at TEXT, lease_expires_at TEXT DEFAULT '', heartbeat_at TEXT DEFAULT '', PRIMARY KEY(firm_id, idem_key, endpoint));
+  created_at TEXT, lease_expires_at TEXT DEFAULT '', heartbeat_at TEXT DEFAULT '', claim_token TEXT DEFAULT '', PRIMARY KEY(firm_id, idem_key, endpoint));
 """
 
 # columns added by R1 to pre-existing demo DBs (fresh DBs get them from SCHEMA)
 MIGRATIONS = {
     "password_resets": [("ip", "TEXT DEFAULT ''")],
-    "idempotency_keys": [("lease_expires_at", "TEXT DEFAULT ''"), ("heartbeat_at", "TEXT DEFAULT ''")],
+    "idempotency_keys": [("lease_expires_at", "TEXT DEFAULT ''"), ("heartbeat_at", "TEXT DEFAULT ''"), ("claim_token", "TEXT DEFAULT ''")],
     "destructive_confirmations": [],
     "users": [("password_hash", "TEXT"), ("mfa_secret", "TEXT DEFAULT ''"), ("mfa_enabled", "INT DEFAULT 0"),
               ("mfa_pending_secret", "TEXT DEFAULT ''"), ("mfa_last_counter", "INT DEFAULT 0"),
@@ -1113,7 +1182,7 @@ MIGRATIONS = {
     "audit_checkpoints": [("firm_id", "TEXT DEFAULT ''")],
     "evidence_documents": [("invoice_key", "TEXT DEFAULT ''"), ("purpose", "TEXT DEFAULT ''"),
                            ("meta_json", "TEXT DEFAULT '{}'"), ("substantive_verified_by", "TEXT DEFAULT ''"),
-                           ("substantive_verified_at", "TEXT DEFAULT ''")],
+                           ("substantive_verified_at", "TEXT DEFAULT ''"), ("idem_key", "TEXT DEFAULT ''")],
     "clients": [("is_qrmp", "INT DEFAULT 0"), ("whatsapp_opt_in", "INT DEFAULT 0"), ("contact_verified", "INT DEFAULT 0"),
                 ("legal_hold", "INT DEFAULT 0"), ("proceedings_until", "TEXT DEFAULT ''"),
                 ("annual_return_filed_date", "TEXT DEFAULT ''"), ("cancellation_date", "TEXT DEFAULT ''"),
@@ -1121,8 +1190,9 @@ MIGRATIONS = {
                 ("annual_return_due_date", "TEXT DEFAULT ''"), ("proceedings_final_disposal_date", "TEXT DEFAULT ''"),
                 ("cancellation_order_date", "TEXT DEFAULT ''"), ("cancellation_effective_date", "TEXT DEFAULT ''"),
                 ("revocation_order_date", "TEXT DEFAULT ''")],
-    "jobs": [("data_hash", "TEXT"), ("attempt_count", "INT DEFAULT 0"), ("last_error", "TEXT")],
-    "documents": [("version_no", "INT DEFAULT 1"), ("storage_path", "TEXT DEFAULT ''")],
+    "jobs": [("data_hash", "TEXT"), ("attempt_count", "INT DEFAULT 0"), ("last_error", "TEXT"),
+             ("filing_evaluation_date", "TEXT DEFAULT ''"), ("filing_evaluation_basis", "TEXT DEFAULT ''")],
+    "documents": [("version_no", "INT DEFAULT 1"), ("storage_path", "TEXT DEFAULT ''"), ("idem_key", "TEXT DEFAULT ''")],
     "exceptions": [("doc_type", "TEXT DEFAULT 'INV'"), ("evidence_ref", "TEXT DEFAULT ''"), ("updated_at", "TEXT"),
                    ("evidence_id", "TEXT DEFAULT ''"), ("ai_explanation", "TEXT DEFAULT ''"), ("ai_needs_review", "INT DEFAULT 0"),
                    ("resolved_raw_invoice", "TEXT DEFAULT ''")],
@@ -1511,7 +1581,7 @@ def sweep_orphan_imports(c):
     return {"promoted": promoted, "marked_unavailable": marked, "orphans_removed": removed}
 
 
-def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content_hash, meta=None, raw_bytes=None, _staged=None):
+def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content_hash, meta=None, raw_bytes=None, _staged=None, idem_key=""):
     declared = _normalize_declared_period((meta or {}).get("declared_period")) if meta else None
     if declared:
         job_row = c.execute("SELECT period FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1538,10 +1608,10 @@ def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content
     extracted = {"rows": len(rows), "format": fmt, "source": source, "parser_version": gst_import.PARSER_VERSION}
     if meta:
         extracted.update({k: v for k, v in meta.items() if v not in (None, "")})
-    c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,storage_path,created_at)"
-              " VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+    c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,storage_path,idem_key,created_at)"
+              " VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
               (doc_id, firm_id, job_id, filename, source, content_hash,
-               json.dumps(extracted), json.dumps({"rows": 1.0}), version, storage_path))
+               json.dumps(extracted), json.dumps({"rows": 1.0}), version, storage_path, idem_key or ""))
     c.execute("DELETE FROM invoices WHERE job_id=? AND source=?", (job_id, source))  # idempotent re-upload
     cols = ",".join(INV_FIELDS)
     ph = ",".join("?" * len(INV_FIELDS))
@@ -1554,7 +1624,7 @@ def _insert_rows(c, firm_id, job_id, source, rows, filename, actor, fmt, content
     return len(rows)
 
 
-def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None, _staged=None):
+def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None, _staged=None, idem_key=""):
     # R6 WS3: the real API path uses the versioned CSV adapter (alias canonicalisation,
     # duplicate-header quarantine) - not the legacy ad-hoc parser.
     try:
@@ -1564,20 +1634,20 @@ def _ingest_csv(c, firm_id, job_id, source, text, filename, actor, meta=None, _s
     merged = dict(meta or {})
     merged.update({k: v for k, v in ameta.items() if k not in merged})
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "csv", sha256_hex(text), merged,
-                        raw_bytes=text.encode(), _staged=_staged)
+                        raw_bytes=text.encode(), _staged=_staged, idem_key=idem_key)
 
 
-def _ingest_json(c, firm_id, job_id, source, text, filename, actor, _staged=None):
+def _ingest_json(c, firm_id, job_id, source, text, filename, actor, _staged=None, idem_key=""):
     """Portal JSON via versioned adapter (R5 WS4): parse fully, then ingest."""
     try:
         rows, meta = gst_import.JsonPortalAdapter().parse(text)
     except gst_import.QuarantineError as e:
         raise ValueError(str(e))
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "json", sha256_hex(text), meta,
-                        raw_bytes=text.encode(), _staged=_staged)
+                        raw_bytes=text.encode(), _staged=_staged, idem_key=idem_key)
 
 
-def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None, _staged=None):
+def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None, _staged=None, idem_key=""):
     """XLSX via hardened versioned adapter (R5 WS4)."""
     try:
         rows, ameta = gst_import.ExcelAdapter().parse(raw)
@@ -1586,7 +1656,7 @@ def _ingest_excel(c, firm_id, job_id, source, raw, filename, actor, meta=None, _
     merged = dict(meta or {})
     merged.update({k: v for k, v in ameta.items() if k not in merged})
     return _insert_rows(c, firm_id, job_id, source, rows, filename, actor, "excel", sha256_hex(raw), merged,
-                        raw_bytes=raw, _staged=_staged)
+                        raw_bytes=raw, _staged=_staged, idem_key=idem_key)
 
 
 def fingerprint(exc):
@@ -1638,7 +1708,7 @@ def _eligibility_snapshot(c, job_id):
     (source, supplier GSTIN, invoice no) with deadline, filing-date basis,
     exception path, blockers and claim-ready amount per invoice."""
     snap = {}
-    for r in c.execute("SELECT source,supplier_gstin,invoice_no,blockers,eligibility FROM recon_results WHERE job_id=?", (job_id,)):
+    for r in c.execute("SELECT source,supplier_gstin,invoice_no,doc_type,blockers,eligibility FROM recon_results WHERE job_id=?", (job_id,)):
         try:
             elig = json.loads(r["eligibility"] or "{}")
             blockers = tuple(json.loads(r["blockers"] or "[]"))
@@ -1649,7 +1719,9 @@ def _eligibility_snapshot(c, job_id):
         # amount). Filing-date basis/date are provenance inputs recorded in the
         # snapshot rows but a provenance-only change with identical decisions is
         # not an eligibility change (e.g. intended due date vs recorded today).
-        snap[(r["source"], r["supplier_gstin"], r["invoice_no"])] = (
+        # Identity includes doc_type (corrective §5): an invoice and a debit/
+        # credit note sharing supplier+number are distinct eligibility rows.
+        snap[(r["source"], r["supplier_gstin"], r["invoice_no"], r["doc_type"])] = (
             s16.get("s16_4_deadline"), s16.get("exception_applied"),
             blockers, elig.get("claim_ready_amount"))
     return snap
@@ -1730,8 +1802,8 @@ def _run_reconciliation(c, firm_id, job_id, actor, return_filing_date=None, fili
         # Explicit filing/evaluation date: ACTUAL s.39 filing date at record-filing
         # (threaded in), otherwise the engine derives the INTENDED statutory due
         # date for this claim period (QRMP-aware via is_qrmp/state). Never period-end.
-        return_filing_date=return_filing_date,
-        filing_date_basis=filing_date_basis,
+        return_filing_date=return_filing_date or (job["filing_evaluation_date"] or None),
+        filing_date_basis=filing_date_basis or (job["filing_evaluation_basis"] or None),
         is_qrmp=bool(client["is_qrmp"]),
         cancellation_order_date=(_sd_value(_smap, "cancellation_order")
                                  or client["cancellation_order_date"] or client["cancellation_date"]) or None,
@@ -1878,7 +1950,7 @@ def enrich_exceptions(c, firm_id, job_id, actor="system:ai-worker"):
     return n
 
 
-def _quarantine_upload(c, firm_id, job_id, source, filename, raw_bytes, actor, reason, fmt, _staged=None):
+def _quarantine_upload(c, firm_id, job_id, source, filename, raw_bytes, actor, reason, fmt, _staged=None, idem_key=""):
     """Retain quarantined originals durably (R6 WS5): bytes + hash + binding +
     reason + parser version. Quarantined data NEVER enters invoices.
     R7 WS5: bytes are staged and promoted only after the caller's commit, so a
@@ -1900,12 +1972,12 @@ def _quarantine_upload(c, firm_id, job_id, source, filename, raw_bytes, actor, r
             os.makedirs(os.path.dirname(final_full), exist_ok=True)
             os.replace(staging_full, final_full)
     version = _doc_version(c, firm_id, job_id, source)
-    c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,storage_path,created_at)"
-              " VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+    c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,storage_path,idem_key,created_at)"
+              " VALUES(?,?,?,?,?,?,?,?,?,?,?,datetime('now'))",
               (doc_id, firm_id, job_id, filename, source, h,
                json.dumps({"quarantined": True, "reason": str(reason)[:300], "parser_version": gst_import.PARSER_VERSION,
                            "format": fmt, "rows": 0}),
-               json.dumps({"rows": 0.0}), version, storage_path))
+               json.dumps({"rows": 0.0}), version, storage_path, idem_key or ""))
     audit(c, firm_id, job_id, actor, "import_quarantined", f"{filename} reason={str(reason)[:160]} sha256={h[:12]}")
     return doc_id
 
@@ -3286,8 +3358,9 @@ class Handler(BaseHTTPRequestHandler):
                         self._idem_replay = True
                         _idem_complete(c, firm, idem_key, endpoint, req_hash, json.dumps(_idem_row))
                         return self.send_json(_idem_row)
-                    self._idem_spec = (firm, idem_key, endpoint, req_hash)
-                    self._idem_hb_stop = _idem_start_heartbeat(firm, idem_key, endpoint)
+                    self._idem_spec = (firm, idem_key, endpoint, req_hash, _idem_row)
+                    self._idem_hb_stop, self._idem_hb_state = _idem_start_heartbeat(
+                        firm, idem_key, endpoint, claim_token=_idem_row)
 
                 # D-19 terminal-state guard: no endpoint may mutate a closed job,
                 # and a filed job may only be closed. (Reads/package unaffected.)
@@ -3331,15 +3404,15 @@ class Handler(BaseHTTPRequestHandler):
                                     return self.send_json({"error": "content_base64 invalid"}, 422)
                                 if len(_raw) > MAX_UPLOAD_BYTES:
                                     return self.send_json({"error": "upload exceeds limit"}, 413)
-                                n = _ingest_excel(c, firm, jid, _source, _raw, safe_name, actor, _declared_meta, _staged=_staged)
+                                n = _ingest_excel(c, firm, jid, _source, _raw, safe_name, actor, _declared_meta, _staged=_staged, idem_key=idem_key or "")
                             elif _is_json:
                                 if not safe_name.lower().endswith(".json"):
                                     return self.send_json({"error": "JSON upload must be a .json file"}, 422)
-                                n = _ingest_json(c, firm, jid, _source, text, safe_name, actor, _staged=_staged)
+                                n = _ingest_json(c, firm, jid, _source, text, safe_name, actor, _staged=_staged, idem_key=idem_key or "")
                             else:
                                 if not safe_name.lower().endswith(".csv"):
                                     return self.send_json({"error": "CSV upload must be a .csv file"}, 422)
-                                n = _ingest_csv(c, firm, jid, _source, text, safe_name, actor, _declared_meta, _staged=_staged)
+                                n = _ingest_csv(c, firm, jid, _source, text, safe_name, actor, _declared_meta, _staged=_staged, idem_key=idem_key or "")
                         except PeriodMismatchError as pe:
                             c.rollback(); _discard_staged(_staged)
                             _raw_q = _raw if _is_excel else (text or "").encode()
@@ -3347,7 +3420,7 @@ class Handler(BaseHTTPRequestHandler):
                             _qstaged = []
                             _pfail = []
                             try:
-                                _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(pe), _fmt_q, _staged=_qstaged)
+                                _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(pe), _fmt_q, _staged=_qstaged, idem_key=idem_key or "")
                                 c.commit(); _pfail = _promote_staged_safe(_qstaged, c, firm, jid); c.commit()
                             except Exception:
                                 c.rollback(); _discard_staged(_qstaged)
@@ -3358,7 +3431,7 @@ class Handler(BaseHTTPRequestHandler):
                             _fmt_q = "excel" if _is_excel else ("json" if _is_json else "csv")
                             _qstaged = []
                             try:
-                                _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(ve), _fmt_q, _staged=_qstaged)
+                                _quarantine_upload(c, firm, jid, _source, safe_name, _raw_q, actor, str(ve), _fmt_q, _staged=_qstaged, idem_key=idem_key or "")
                                 c.commit(); _pfail = _promote_staged_safe(_qstaged, c, firm, jid); c.commit()
                                 return self.send_json({"error": str(ve), "quarantined": True, "original_unavailable": bool(_pfail)}, 422)
                             except Exception:
@@ -3395,9 +3468,9 @@ class Handler(BaseHTTPRequestHandler):
                         h = sha256_hex(text)
                         version = _doc_version(c, firm, jid, kind)
                         doc_id = str(uuid.uuid4())
-                        c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,created_at)"
-                                  " VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))",
-                                  (doc_id, firm, jid, safe_name, kind, h, json.dumps(fields), json.dumps(conf), version))
+                        c.execute("INSERT INTO documents(id,firm_id,job_id,filename,kind,content_hash,extracted,confidence,version_no,idem_key,created_at)"
+                                  " VALUES(?,?,?,?,?,?,?,?,?,?,datetime('now'))",
+                                  (doc_id, firm, jid, safe_name, kind, h, json.dumps(fields), json.dumps(conf), version, idem_key or ""))
                         min_conf = min((conf.get(k, 0) for k in ("invoice_no", "supplier_gstin", "taxable", "total")), default=0)
                         inserted = False
                         if fields.get("invoice_no") and fields.get("supplier_gstin") and min_conf >= 0.8:
@@ -3531,7 +3604,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
                                                   "filing_date", "acknowledgement", "fy_start", "date_value") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, "", os.path.basename(filename),
-                                              ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta)
+                                              ctype, raw, actor, invoice_key="|".join(ikey), purpose=purpose, meta=_meta, idem_key=idem_key or "")
                         invalidate_approval(c, firm, jid, actor, "job evidence uploaded after approval")
                         c.commit()
                         return self.send_json({"evidence_id": doc["id"], "sha256": doc["sha256"], "version": doc["version"]}, 201)
@@ -3640,7 +3713,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   "cancellation_order_date", "cancellation_effective_date", "revocation_order_date",
                                                   "filing_date", "acknowledgement", "fy_start", "date_value") if data.get(k) is not None}
                         doc = _store_evidence(c, firm, job["client_id"], jid, eid, os.path.basename(filename), ctype, raw, actor,
-                                              invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta)
+                                              invoice_key="|".join(_ikey_exc), purpose=purpose, meta=_meta, idem_key=idem_key or "")
                         invalidate_approval(c, firm, jid, actor, "evidence uploaded after approval")
                         c.commit()
                         return self.send_json({"evidence_id": doc["id"], "sha256": doc["sha256"], "version": doc["version"]}, 201)
@@ -3924,6 +3997,11 @@ class Handler(BaseHTTPRequestHandler):
                                                 "code": "EVIDENCE_INVALID_AT_FILING", "invalid_evidence": _invalid_ev}, 409)
                         audit(c, firm, jid, actor, "approval_invalidated",
                               f"actual filing date {_filing_date} ({_filing_basis}) beyond a Section 16 cutoff: claim_ready {_snap_summary.get('claim_ready_amount')} -> {_new_summary.get('claim_ready_amount')}; changed_invoices={len(_changed_keys)} e.g. {_changed_keys[:3]}")
+                        # Persist the actual evaluation date so reapproval evaluates
+                        # at the SAME actual date (no intended-date restoration loop):
+                        # the CA can then approve the reduced claim and file it.
+                        c.execute("UPDATE jobs SET filing_evaluation_date=?, filing_evaluation_basis=? WHERE id=?",
+                                  (_filing_date, _filing_basis, jid))
                         audit(c, firm, jid, actor, "filing_rejected_cutoff_passed", f"filing_date={_filing_date} basis={_filing_basis} changed={len(_changed_keys)}")
                         c.commit()
                         return self.send_json({"error": "actual filing date is beyond a Section 16 statutory cutoff for approved ITC; approval invalidated and reconciliation refreshed at the filing date",
@@ -3957,9 +4035,18 @@ class Handler(BaseHTTPRequestHandler):
                 # The placeholder claim already prevents any re-execution; record the
                 # completed response into it (retried on transient locks). Ultimate
                 # persistence failure is AUDITED explicitly, never silent (corrective §13).
-                firm_id, key, endpoint, req_hash = self._idem_spec
+                # Fenced workers (heartbeat lost ownership) never overwrite receipts (§2).
+                firm_id, key, endpoint, req_hash, claim_token = self._idem_spec
                 code, obj = self._captured
-                if not _idem_complete(c, firm_id, key, endpoint, req_hash, json.dumps(obj)):
+                _hb_state = getattr(self, "_idem_hb_state", {}) or {}
+                if _hb_state.get("lost"):
+                    try:
+                        audit(c, firm_id, None, "system:idempotency", "idempotency_fenced_out",
+                              f"endpoint={endpoint} key={key} heartbeat_lost=1 completion_refused=1")
+                        c.commit()
+                    except Exception:
+                        pass
+                elif not _idem_complete(c, firm_id, key, endpoint, req_hash, json.dumps(obj), claim_token=claim_token):
                     try:
                         audit(c, firm_id, None, "system:idempotency", "idempotency_persistence_failed",
                               f"endpoint={endpoint} key={key} placeholder_prevents_reexecution=1")

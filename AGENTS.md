@@ -76,8 +76,9 @@ production gates and supply-chain pinning.
     (16(4) deadline or 30 days after revocation ORDER), with structured
     S16_EXCEPTION evidence + CA substantive review (retrospective effective
     dates are valid). The claim return period is the ACTUAL filing period —
-    quarterly for QRMP, monthly otherwise; missing/malformed periods fail
-    closed. Expired/undated invoices get `ITC_TIME_LIMIT_REVIEW`.
+    quarterly for QRMP, monthly otherwise; canonical `YYYY-MM` periods only
+    (suffixes/padding rejected); missing/malformed periods fail closed.
+    Expired/undated invoices get `ITC_TIME_LIMIT_REVIEW`.
 13. **Purpose-specific evidence only.** RCM/Import-BoE/Import-IGST/ISD each
     need their own bound, structurally valid (real PDF/PNG/JPEG parser),
     integrity-verified, CA-substantively-reviewed documents. Generic evidence
@@ -96,8 +97,9 @@ production gates and supply-chain pinning.
     (jobless) delivery actually dispatches: ENC1 payloads decrypt only in
     memory at dispatch, undecryptable/expired fail closed, and no token is
     created unless delivery can be queued atomically through a configured
-    provider (parsed-scheme HTTPS mandatory in production — uppercase HTTP
-    and redirect downgrades refused; step-up factors are consumed
+    provider (parsed-scheme HTTPS with valid authority mandatory in
+    production — uppercase HTTP, malformed authorities and ALL redirects
+    refused; step-up factors are consumed
     durably even when later checks reject); the SCHEDULER dispatches
     the outbox automatically every tick (no manual CA trigger). Login does
     equalised ~600k KDF work on every failure path (unknown/legacy/current/

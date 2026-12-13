@@ -366,6 +366,19 @@ def _add_months_to_date(d, months):
     return date(y, m, min(d.day, _cal.monthrange(y, m)[1]))
 
 
+def _parse_claim_period(v):
+    """Canonical claim-period syntax YYYY-MM with a valid month (corrective §6).
+    Suffixes, padding variants and malformed values are rejected, never trimmed."""
+    import re as _re
+    s = str(v or "")
+    if not _re.fullmatch(r"\d{4}-\d{2}", s):
+        return None
+    y, m = int(s[:4]), int(s[5:7])
+    if not (1 <= m <= 12):
+        return None
+    return y, m
+
+
 def s16_evaluation_date(return_filing_date=None, claim_period=None, books=None,
                         is_qrmp=False, buyer_state=""):
     """Explicit return-filing/evaluation date for the s.16 time-limit test.
@@ -379,7 +392,9 @@ def s16_evaluation_date(return_filing_date=None, claim_period=None, books=None,
     if return_filing_date:
         d = _parse_invoice_date(return_filing_date)
         return (d, "actual_return_filing_date") if d else (None, "unavailable_fail_closed")
-    period = str(claim_period or "")[:7] or None
+    if claim_period not in (None, "") and _parse_claim_period(claim_period) is None:
+        return None, "unavailable_fail_closed"  # malformed supplied period: never trimmed/accepted
+    period = str(claim_period or "") or None
     if not period and books:
         months = [str(r.get("date") or "")[:7] for r in books if str(r.get("date") or "")[:4].isdigit()]
         period = max(months) if months else None
@@ -422,10 +437,10 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
     # Missing/malformed period -> (None, None) -> fail closed in 16(6).
     _claim_period_start = None
     _claim_period_end = None
-    _cp = str(claim_period or "")[:7]
-    if _cp and len(_cp) == 7 and _cp[4] == "-":
+    _cp_parsed = _parse_claim_period(claim_period) if claim_period not in (None, "") else None
+    if _cp_parsed is not None:
         try:
-            _cy2, _cm2 = int(_cp[:4]), int(_cp[5:7])
+            _cy2, _cm2 = _cp_parsed
             if is_qrmp:
                 _qm = ((_cm2 - 1) // 3) * 3 + 1
                 _claim_period_start = date(_cy2, _qm, 1)
