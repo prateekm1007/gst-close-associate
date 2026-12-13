@@ -671,6 +671,10 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
         _s16_exc_applied = False
         _s16_prov = {"filing_date_basis": _filing_basis,
                      "filing_date": _claim_date.isoformat() if _claim_date else None}
+        if doc == DOC_CN:
+            # Section 16(4) restricts invoices/debit notes; a credit note's
+            # reduction is not time-gated (only its missing/unparseable date is).
+            _s16_prov["cn_exempt_from_s16_time_gate"] = True
         _ideadline, _fy = s16_deadline(b.get("date"), annual_return_dates)
         if _ideadline is not None:
             _s16_prov["s16_4_deadline"] = _ideadline.isoformat()
@@ -681,13 +685,13 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 "Invoice date is missing/unparseable; Section 16(4) time-limit eligibility cannot be established.",
                 "CA to record a valid invoice date; time-expired ITC requires Section 16(5)/(6) evaluation.", "ca", True,
                 f"books:{b.get('invoice_no')} date={b.get('date','MISSING')} rule={RULE_SET_VERSION} s16(4)")
-        elif _claim_date is None:
+        elif _claim_date is None and doc != DOC_CN:
             blk("ITC_TIME_LIMIT_REVIEW")
             exc("ITC_TIME_LIMIT_REVIEW", "high", b,
                 "No return filing/evaluation date is available; Section 16(4) eligibility fails closed rather than assuming the tax-period end is the filing date.",
                 "CA to supply the actual/intended GSTR-3B filing date for this claim.", "ca", True,
                 f"books:{b.get('invoice_no')} deadline={_ideadline.isoformat()} fy={_fy} filing_date=UNAVAILABLE rule={RULE_SET_VERSION} s16(4)")
-        elif _claim_date > _ideadline:
+        elif _claim_date is not None and _claim_date > _ideadline and doc != DOC_CN:
             _ok16 = False
             _mode16 = None
             if _fy in S16_5_FYS and _claim_date <= S16_5_CLAIM_BY:
@@ -798,6 +802,10 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
                 "CA to verify BoE IGST payment evidence before claim.", "ca", False,
                 f"books:{b.get('invoice_no')} import")
             _dec, _ready = _eligibility_decision(row_blockers, key, "import", s_tax, _imp_verified, (b.get("invoice_no") or "").strip())
+            if doc == DOC_CN:
+                _ready = _imp_verified
+                _dec["claim_ready_amount"] = str(q(_ready))
+                _dec["cn_reduction_always_applies"] = True
             _dec["s16"] = _s16_prov
             if _s16_exc_applied: _dec["s16_exception_applied"] = True
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _imp_verified; layer_totals["claim_ready"] += _ready
@@ -832,6 +840,10 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             buckets["isd_verified"] += _isd_verified
             buckets["isd_itc"] += s_tax
             _dec, _ready = _eligibility_decision(row_blockers, key, "isd", s_tax, _isd_verified, (b.get("invoice_no") or "").strip())
+            if doc == DOC_CN:
+                _ready = _isd_verified
+                _dec["claim_ready_amount"] = str(q(_ready))
+                _dec["cn_reduction_always_applies"] = True
             _dec["s16"] = _s16_prov
             if _s16_exc_applied: _dec["s16_exception_applied"] = True
             layer_totals["potential"] += s_tax; layer_totals["evidence_verified"] += _isd_verified; layer_totals["claim_ready"] += _ready
@@ -982,8 +994,18 @@ def reconcile(books, portal, buyer_state="", recipient_gstin="", tolerance=TOLER
             elif not gate_applied and status.startswith("MATCHED"):
                 buckets["eligible"] += s_tax; row_verified = s_tax
 
+        if doc == DOC_CN and status != "AMENDED_SUPERSEDED":
+            # A credit note's reduction ALWAYS applies to potential/verified/
+            # claim-ready layers; its blockers still raise exceptions and block
+            # approval, but never zero the reduction (F-1).
+            row_potential = s_tax
+            row_verified = s_tax
         _dec, _ready = _eligibility_decision(row_blockers, key, "rcm" if truthy(b.get("rcm_flag")) else "normal",
                                              row_potential, row_verified, (b.get("invoice_no") or "").strip())
+        if doc == DOC_CN and status != "AMENDED_SUPERSEDED":
+            _ready = row_verified
+            _dec["claim_ready_amount"] = str(q(_ready))
+            _dec["cn_reduction_always_applies"] = True
         _dec["s16"] = _s16_prov
         if _s16_exc_applied: _dec["s16_exception_applied"] = True
         layer_totals["potential"] += row_potential
