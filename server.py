@@ -2265,6 +2265,14 @@ def retention_sweep(c, actor="system:retention"):
     for doc in c.execute("SELECT * FROM evidence_documents WHERE retention_until!=''"):
         if not deletable_jobs.get(doc["job_id"], False):
             continue  # parent job still statutorily protected - doc (and file) survive
+        # Recheck at deletion time (Codex 4902172232): a statutory extension
+        # committed after the cache was built must protect the evidence bytes.
+        _job_now = c.execute("SELECT * FROM jobs WHERE id=?", (doc["job_id"],)).fetchone()
+        try:
+            if not _job_now or not _job_deletable(c, _job_now):
+                continue
+        except Exception:
+            continue  # fail closed: unreadable statutory data protects the doc
         try:
             os.unlink(os.path.join(DATA_DIR, doc["storage_path"]))
         except Exception:
@@ -2577,7 +2585,10 @@ def process_communications(c, firm, actor, limit=10, access_user=None):
             c.commit()
             continue
         _send_body = m["body"]
-        if "ENC1:" in (m["body"] or ""):
+        # Decryption is gated to genuine password-reset outbox entries (event_id
+        # pwreset:<hash16>) — arbitrary caller text containing ENC1: is delivered
+        # verbatim, never routed through token lookup (Codex 4902172238).
+        if str(m.get("event_id") or "").startswith("pwreset:") and "ENC1:" in (m["body"] or ""):
             # Decrypt ONLY in memory, immediately before provider delivery;
             # the stored outbox body remains ciphertext. Undecryptable or
             # expired/consumed tokens fail closed: nothing is sent.
@@ -3092,6 +3103,7 @@ class Handler(BaseHTTPRequestHandler):
                 if accepted > 0:
                     c.execute("UPDATE users SET mfa_last_counter=? WHERE id=?", (accepted, user["id"]))
                 c.execute("UPDATE users SET mfa_enabled=0, mfa_secret='', mfa_pending_secret='' WHERE id=?", (user["id"],))
+                c.execute("UPDATE mfa_recovery_codes SET used_at=datetime('now') WHERE user_id=? AND used_at=''", (user["id"],))
                 c.execute("DELETE FROM sessions WHERE user_id=?", (user["id"],))  # revoke everything; CA must re-login into enroll-only
                 audit(c, firm, None, actor, "mfa_disabled_stepup", "all_sessions_revoked re_enrollment_required_for_ca")
                 c.commit()
@@ -3140,6 +3152,9 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "second approver step-up failed", "code": "DUAL_APPROVAL_REQUIRED"}, 403)
                     second_approver = second["email"]
                 c.execute("UPDATE users SET mfa_enabled=0, mfa_secret='', mfa_pending_secret='', mfa_last_counter=0 WHERE id=?", (target["id"],))
+                # Invalidate pre-reset recovery codes with the secret (Codex 4902172240):
+                # an exposed code must not survive re-enrolment as a valid factor.
+                c.execute("UPDATE mfa_recovery_codes SET used_at=datetime('now') WHERE user_id=? AND used_at=''", (target["id"],))
                 c.execute("DELETE FROM sessions WHERE user_id=?", (target["id"],))
                 c.execute("INSERT INTO communications(id,firm_id,job_id,channel,to_addr,subject,body,status,event_id,direction,attempts,created_at)"
                           " VALUES(?,?,?,?,?,?,?,?,?,'out',0,datetime('now'))",
