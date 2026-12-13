@@ -54,8 +54,10 @@ class TestRetentionBoundaries(unittest.TestCase):
         self.assertEqual(D("2018-06"), date(2026, 12, 31))
         self.assertEqual(D("2019-06"), date(2027, 3, 31))
         self.assertEqual(D("2020-06"), date(2028, 2, 28))
-        # Per-client stored due date overrides the table (FY17-18 Group A: 05-02-2020).
-        self.assertEqual(D("2017-06", annual_due="2020-02-05"), date(2026, 2, 5))
+        # F-4: an earlier override cannot shorten below the table date (max wins);
+        # a later override extends.
+        self.assertEqual(D("2017-06", annual_due="2020-02-05"), date(2026, 2, 7))
+        self.assertEqual(D("2017-06", annual_due="2020-03-01"), date(2026, 3, 1))
 
     def test_add_months_calendar_exactness(self):
         A = server._add_months
@@ -304,10 +306,12 @@ class TestCorrectiveAPI(unittest.TestCase):
                                           cancellation_effective_date="2023-10-05", revocation_order_date="2024-02-10"))
         self.assertEqual(code, 201, data)
         doc_id = data["evidence_id"]
-        # mismatched statutory date vs client record -> 422
+        # F-6: a differing date is a legitimate CORRECTION candidate — upload
+        # validation is against the proposed dates in the metadata, not the
+        # currently recorded ones (the statutory-date POST then scope-checks).
         code, _ = self.staff.call("POST", f"/api/jobs/{job}/evidence/upload",
                                   dict(base, cancellation_order_date="2023-10-05", revocation_order_date="2024-03-01"))
-        self.assertEqual(code, 422)
+        self.assertEqual(code, 201)
         # integrity verify (CA, four-eyes) then SEPARATE CA substantive review
         code, _ = self.ca.call("POST", f"/api/jobs/{job}/evidence/{doc_id}/verify", {})
         self.assertEqual(code, 200)

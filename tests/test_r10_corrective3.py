@@ -498,8 +498,8 @@ class TestCorrective3API(unittest.TestCase):
                            server.checkpoint_hash_for(det["upto_id"], det["head_hash"], det["count"])))
             c.commit()
             server.retry_checkpoint_exports(c)
-            files = [f for f in os.listdir(cp_dir) if f.startswith("checkpoint-")]
-            self.assertEqual(len(files), 2, files)
+            files = [f for f in os.listdir(cp_dir) if f.startswith("checkpoint-") and "cp-uniq-" in f]
+            self.assertEqual(len(files), 2, files)  # both same-timestamp checkpoints survive independently
             c.close()
         finally:
             os.environ.pop("GST_CHECKPOINT_DIR", None)

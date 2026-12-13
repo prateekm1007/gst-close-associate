@@ -268,16 +268,24 @@ class TestCorrective2API(unittest.TestCase):
         c.execute("INSERT INTO jobs(id,firm_id,client_id,period,status,due_date,created_at)"
                   " VALUES('job-ret-fy17','firm-sharma',?,'2017-06','closed','2017-06-28',datetime('now'))", (cid,))
         c.commit(); c.close()
-        code, _ = self._record_date(cid, "annual_return_due", "2020-02-05", fy=2017, job=_job, inv="RT-1")
-        self.assertEqual(code, 201)
+        # F-4: an override EARLIER than the table date is refused (422) — it can
+        # never shorten retention; the table date (2020-02-07) remains effective.
+        code, data = self._record_date(cid, "annual_return_due", "2020-02-05", fy=2017, job=_job, inv="RT-1")
+        self.assertEqual(code, 422, data)
+        self.assertEqual(data.get("code"), "DUE_DATE_BEFORE_STATUTORY_MINIMUM")
         _wait_next_window()
         code, _ = self._record_date(cid, "annual_return_due", "2020-12-31", fy=2018, job=_job, inv="RT-1")
         self.assertEqual(code, 201)
-        # FY2017 deadline with override = 2026-02-05; on 2026-02-06 the job is deletable
-        # (table date 2026-02-07 would still protect it; FY2018 override irrelevant).
+        # FY2017 deadline stays table-based 2026-02-07; on 2026-02-06 still protected.
         real = server._today_ist
         try:
             server._today_ist = lambda: date(2026, 2, 6)
+            c = server.conn(); out = server.retention_sweep(c); c.close()
+            c = server.conn()
+            _alive = c.execute("SELECT COUNT(*) n FROM jobs WHERE id='job-ret-fy17'").fetchone()["n"]
+            c.close()
+            self.assertEqual(_alive, 1)
+            server._today_ist = lambda: date(2026, 2, 8)
             c = server.conn(); out = server.retention_sweep(c); c.close()
         finally:
             server._today_ist = real
