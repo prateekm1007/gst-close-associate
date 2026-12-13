@@ -97,13 +97,58 @@ jobs:
           for _dep in ("pypdf", "Pillow", "cryptography"):
               assert _dep in readme, f"README missing dependency {_dep}"
           assert "102 tests" not in readme and "zero installs" not in readme
+          # N-3/constitution C-4: STATUS.md is the ONE current-state report.
+          _status = read("STATUS.md")
+          _slines = _status.splitlines()
+          assert len(_slines) <= 150, f"STATUS.md has {len(_slines)} lines (cap 150)"
+          _heads = [ln.strip() for ln in _slines if ln.startswith("## ")]
+          assert len(_heads) == len(set(_heads)), f"STATUS.md duplicate headings: {_heads}"
+          _m = re.search(r"collected=(\d+)", _status)
+          assert _m and int(_m.group(1)) == _count, "STATUS.md collected count stale vs CI collection (regenerate with tools/evidence.py)"
           print(f"docs/supply-chain/release checks OK; collected tests={_count}")
+          PY
+      - name: Complexity ratchet (quality_baseline.json)
+        run: |
+          python - <<'PY'
+          import ast, json, os
+          base = json.load(open("quality_baseline.json", encoding="utf-8"))
+          fails = []
+          recorded_files = set(base["file_lines"])
+          for path, recorded in sorted(base["file_lines"].items()):
+              if not os.path.exists(path):
+                  fails.append(f"recorded file missing: {path}")
+                  continue
+              actual = len(open(path, encoding="utf-8", errors="replace").read().splitlines())
+              if actual > recorded:
+                  fails.append(f"{path}: {actual} lines > baseline {recorded}")
+          for dp, dns, fns in os.walk("."):
+              dns[:] = [d for d in dns if d not in (".git", "__pycache__", "node_modules")]
+              for fn in fns:
+                  if not fn.endswith(".py"):
+                      continue
+                  path = os.path.relpath(os.path.join(dp, fn), ".").replace(os.sep, "/")
+                  if path in recorded_files:
+                      continue
+                  actual = len(open(path, encoding="utf-8", errors="replace").read().splitlines())
+                  if actual > base["max_file_lines"]:
+                      fails.append(f"new file {path}: {actual} lines > max_file_lines {base['max_file_lines']}")
+          for path, recorded in sorted(base["max_function_lines_by_file"].items()):
+              if not os.path.exists(path):
+                  continue
+              tree = ast.parse(open(path, encoding="utf-8", errors="replace").read())
+              for node in ast.walk(tree):
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      ln = node.end_lineno - node.lineno + 1
+                      if ln > recorded:
+                          fails.append(f"{path}:{node.name} function {ln} lines > baseline max {recorded}")
+          assert not fails, "complexity ratchet failed:\n" + "\n".join(fails)
+          print(f"ratchet OK: max file {base['max_file_lines']} ({base['largest_file']}), max function {base['max_function_lines']} ({base['largest_function_file']})")
           PY
       - name: Release protection verification (REPORTING ONLY — green here is NOT proof of protection; see branch_protection_export.json)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python release_check.py || echo "release_check reported UNVERIFIED/NON-COMPLIANT (see R10_REPORT for authorised-token result)"
+        run: python release_check.py || echo "release_check reported UNVERIFIED/NON-COMPLIANT (see STATUS.md for authorised-token result)"
       - name: Run full test suite (warnings as errors)
         run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Pilot synthetic report freshness (excl. volatile durations)
